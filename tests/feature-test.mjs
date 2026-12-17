@@ -246,7 +246,7 @@ const embeddedSvg = svgDocument(embeddedDiagram, {
 assert.ok(embeddedSvg.includes('class="vfsm-label-rect is-number"'), 'numbered chips are not marked as embedded')
 assert.ok(!plainSvg.includes('vfsm-label-rect is-number'), 'text chips must keep the bordered style')
 console.log('embedded numbering: OK')
-// Project file round trip: Verilog stays readable, metadata comes back typed.
+// Project file round trip: the project is separate JSON, the Verilog stays pure.
 const projectMeta = {
   format: 'dsh-verilog-fsm-project',
   version: 1,
@@ -258,17 +258,31 @@ const projectMeta = {
   labelPlacements: { ['IDLE\u0000START']: { percent: 0.3, offset: 12 } },
 }
 const projectText = serializeProjectFile(generated.code, projectMeta)
-assert.ok(projectText.includes('// @vfsm-project-begin') && projectText.includes('// @vfsm-project-end'))
-assert.ok(projectText.startsWith(generated.code.trim()))
+assert.ok(projectText.trim().startsWith('{'), 'project file must be separate JSON, not comments in Verilog')
+assert.ok(!projectText.includes('@vfsm-project-begin'), 'project file must not use the legacy embedded block')
+const projectJson = JSON.parse(projectText)
+assert.equal(projectJson.format, 'dsh-verilog-fsm-project')
+assert.equal(projectJson.code, generated.code.trim())
+assert.equal(projectJson.numbering, true)
+assert.equal(projectJson.edgeStyles['IDLE\u0000START'].color, '#ff0000')
 const projectRound = parseProjectFile(projectText)
+assert.equal(projectRound.kind, 'project')
 assert.equal(projectRound.code.trim(), generated.code.trim())
 assert.equal(projectRound.metadata.format, 'dsh-verilog-fsm-project')
 assert.equal(projectRound.metadata.numbering, true)
-assert.equal(projectRound.metadata.edgeStyles['IDLE\u0000START'].color, '#ff0000')
 assert.equal(projectRound.metadata.nodeOffsets.IDLE.x, 20)
 const plainRound = parseProjectFile(generated.code)
+assert.equal(plainRound.kind, 'plain')
 assert.equal(plainRound.metadata, null)
 assert.equal(plainRound.code, generated.code)
+// Older `.v` files with an embedded metadata comment remain readable.
+const legacyMeta = { ...projectMeta }
+const legacyText = generated.code + '\n\n// @vfsm-project-begin\n// '
+  + JSON.stringify(legacyMeta, null, 2).split('\n').join('\n// ') + '\n// @vfsm-project-end\n'
+const legacyRound = parseProjectFile(legacyText)
+assert.equal(legacyRound.kind, 'legacy')
+assert.equal(legacyRound.code.trim(), generated.code.trim())
+assert.equal(legacyRound.metadata.edgeStyles['IDLE\u0000START'].color, '#ff0000')
 console.log('project file round trip: OK')
 
 // Per-edge custom colour / dash / width flow into the SVG and its label.

@@ -2306,6 +2306,7 @@ window.__ModuleLoader__.load({
       modeTable: 'Transition table',
       openFile: 'Open file',
       saveProject: 'Save project',
+      exportVerilog: 'Export Verilog',
       saved: 'Saved',
       saveFailed: 'Save failed',
       openInWindow: 'Open in window',
@@ -2410,6 +2411,7 @@ window.__ModuleLoader__.load({
       modeTable: '跳转表',
       openFile: '打开文件',
       saveProject: '保存工程',
+      exportVerilog: '导出 Verilog',
       saved: '已保存',
       saveFailed: '保存失败',
       openInWindow: '独立窗口',
@@ -3223,41 +3225,65 @@ body[data-ds-dark-theme] .vfsm-page {
       return from + '\u0000' + to
     }
 
-    /** Project file: Verilog source with a readable JSON metadata comment. */
+    /**
+     * Project files are kept separate from the Verilog design file. The project
+     * file (.vfsm.json) is plain readable JSON carrying the Verilog source plus
+     * all diagram metadata; the .v file stays pure Verilog. Older files that
+     * embedded the metadata in a `.v` comment block are still readable.
+     */
     const PROJECT_FORMAT = 'dsh-verilog-fsm-project'
     const PROJECT_VERSION = 1
     const PROJECT_BEGIN = '// @vfsm-project-begin'
     const PROJECT_END = '// @vfsm-project-end'
 
-    /** Serialize the editable project: Verilog plus diagram metadata comments. */
+    /** Serialize the separate project file: readable JSON, design source inside. */
     function serializeProjectFile(code, metadata) {
-      const body = String(code === undefined || code === null ? '' : code).replace(/\s+$/, '')
-      const json = JSON.stringify(metadata, null, 2).split('\n').map(line => '// ' + line).join('\n')
-      return body + '\n\n' + PROJECT_BEGIN + '\n' + json + '\n' + PROJECT_END + '\n'
+      const project = Object.assign({}, metadata === undefined || metadata === null ? {} : metadata, {
+        format: PROJECT_FORMAT,
+        version: PROJECT_VERSION,
+        code: String(code === undefined || code === null ? '' : code).replace(/\s+$/, ''),
+      })
+      return JSON.stringify(project, null, 2) + '\n'
     }
 
-    /** Read a saved project file, stripping the metadata comment before parsing. */
+    /**
+     * Read a project file (.vfsm.json), an older `.v` with an embedded project
+     * comment, or plain Verilog. `kind` tells the caller which handle it is.
+     */
     function parseProjectFile(text) {
       const source = String(text === undefined || text === null ? '' : text)
-      const beginMatch = /\/\/\s*@vfsm-project-begin[^\n]*\n/.exec(source)
-      if (beginMatch === null) return { code: source, metadata: null }
-      const head = source.slice(0, beginMatch.index)
-      const rest = source.slice(beginMatch.index + beginMatch[0].length)
-      const endMatch = /\/\/\s*@vfsm-project-end[^\n]*/.exec(rest)
-      if (endMatch === null) return { code: source, metadata: null }
-      const raw = rest.slice(0, endMatch.index)
-        .split(/\r?\n/)
-        .map(line => line.replace(/^\s*\/\/\s?/, ''))
-        .join('\n')
-        .trim()
-      let metadata = null
-      try { metadata = JSON.parse(raw) } catch (error) { metadata = null }
-      if (metadata === null || typeof metadata !== 'object' || metadata.format !== PROJECT_FORMAT) {
-        metadata = null
+      const trimmed = source.trim()
+      if (trimmed.startsWith('{')) {
+        try {
+          const project = JSON.parse(trimmed)
+          if (project !== null && typeof project === 'object'
+            && project.format === PROJECT_FORMAT && typeof project.code === 'string') {
+            return { code: project.code, metadata: project, kind: 'project' }
+          }
+        } catch (error) { /* fall through to plain Verilog */ }
+        return { code: source, metadata: null, kind: 'plain' }
       }
-      const tail = rest.slice(endMatch.index + endMatch[0].length).replace(/^\s+/, '')
-      const code = [head.replace(/\s+$/, ''), tail].filter(part => part !== '').join('\n\n')
-      return { code, metadata }
+      const beginMatch = /\/\/\s*@vfsm-project-begin[^\n]*\n/.exec(source)
+      if (beginMatch !== null) {
+        const head = source.slice(0, beginMatch.index)
+        const rest = source.slice(beginMatch.index + beginMatch[0].length)
+        const endMatch = /\/\/\s*@vfsm-project-end[^\n]*/.exec(rest)
+        if (endMatch !== null) {
+          const raw = rest.slice(0, endMatch.index)
+            .split(/\r?\n/)
+            .map(line => line.replace(/^\s*\/\/\s?/, ''))
+            .join('\n')
+            .trim()
+          let metadata = null
+          try { metadata = JSON.parse(raw) } catch (error) { metadata = null }
+          if (metadata !== null && typeof metadata === 'object' && metadata.format === PROJECT_FORMAT) {
+            const tail = rest.slice(endMatch.index + endMatch[0].length).replace(/^\s+/, '')
+            const code = [head.replace(/\s+$/, ''), tail].filter(part => part !== '').join('\n\n')
+            return { code, metadata, kind: 'legacy' }
+          }
+        }
+      }
+      return { code: source, metadata: null, kind: 'plain' }
     }
 
     /** Per-edge custom style overrides, keyed by transitionKey. */
@@ -3402,7 +3428,8 @@ body[data-ds-dark-theme] .vfsm-page {
       const [showTable, setShowTable] = useState(sessionState.showTable)
       const [isFullscreen, setIsFullscreen] = useState(false)
       const fileInput = useRef(null)
-      const fileHandleRef = useRef(null)
+      const projectHandleRef = useRef(null)
+      const designHandleRef = useRef(null)
       const saveTimer = useRef(null)
       const standaloneWin = useRef(null)
       const viewPane = useRef(null)
@@ -3621,7 +3648,8 @@ body[data-ds-dark-theme] .vfsm-page {
       }
 
       const loadSample = () => {
-        fileHandleRef.current = null
+        projectHandleRef.current = null
+        designHandleRef.current = null
         switchMode('code')
         setFsmIndex(0)
         sessionState.fsmIndex = 0
@@ -3629,7 +3657,8 @@ body[data-ds-dark-theme] .vfsm-page {
       }
 
       const clearSource = () => {
-        fileHandleRef.current = null
+        projectHandleRef.current = null
+        designHandleRef.current = null
         setFsmIndex(0)
         sessionState.fsmIndex = 0
         changeCode('', '')
@@ -3706,8 +3735,18 @@ body[data-ds-dark-theme] .vfsm-page {
           sessionState.table = tableData
         }
         setFileError('')
-        changeCode(project.code, name)
-        fileHandleRef.current = handle === undefined ? null : handle
+        const displayName = project.kind === 'project'
+          && typeof metadata.fileName === 'string' && metadata.fileName !== ''
+          ? metadata.fileName
+          : name
+        changeCode(project.code, displayName)
+        if (project.kind === 'project') {
+          projectHandleRef.current = handle === undefined ? null : handle
+          designHandleRef.current = null
+        } else {
+          designHandleRef.current = handle === undefined ? null : handle
+          projectHandleRef.current = null
+        }
       }
 
       const openProjectFile = async () => {
@@ -3715,7 +3754,10 @@ body[data-ds-dark-theme] .vfsm-page {
           try {
             const handles = await window.showOpenFilePicker({
               multiple: false,
-              types: [{ description: 'Verilog / FSM project', accept: { 'text/plain': ['.v', '.sv', '.vh', '.txt'] } }],
+              types: [
+                { description: 'FSM project', accept: { 'application/json': ['.json'] } },
+                { description: 'Verilog', accept: { 'text/plain': ['.v', '.sv', '.vh', '.txt'] } },
+              ],
             })
             const handle = handles[0]
             const file = await handle.getFile()
@@ -4449,30 +4491,61 @@ body[data-ds-dark-theme] .vfsm-page {
         await writable.close()
       }
 
+      const projectSuggestedName = () => {
+        const suffix = '.vfsm.json'
+        if (fileName === '') return 'fsm-diagram' + suffix
+        if (/\.vfsm\.json$/i.test(fileName)) return fileName
+        return fileName.replace(/\.[^./\\]+$/, '') + suffix
+      }
+
+      const verilogSuggestedName = () => {
+        if (fileName !== '') {
+          if (/\.(v|sv|vh)$/i.test(fileName)) return fileName
+          if (/\.vfsm\.json$/i.test(fileName)) return fileName.replace(/\.vfsm\.json$/i, '.v')
+          return fileName.replace(/\.[^./\\]+$/, '') + '.v'
+        }
+        if (mode === 'table') return (table.moduleName || 'fsm_generated') + '.v'
+        return 'fsm-diagram.v'
+      }
+
+      const saveFileWithPicker = async (handleRef, suggestedName, text, mime) => {
+        if (handleRef.current !== null) {
+          await writeFileHandle(handleRef.current, text)
+          noteSaved()
+          return true
+        }
+        if (typeof window !== 'undefined' && typeof window.showSaveFilePicker === 'function') {
+          try {
+            const handle = await window.showSaveFilePicker({ suggestedName })
+            await writeFileHandle(handle, text)
+            handleRef.current = handle
+            noteSaved()
+            return true
+          } catch (error) {
+            if (error !== null && error !== undefined && error.name === 'AbortError') return false
+          }
+        }
+        downloadTextFile(text, suggestedName, mime)
+        noteSaved()
+        return true
+      }
+
       const saveProject = async () => {
         const source = mode === 'table' ? generatedCode : code
         const text = serializeProjectFile(source, buildProjectMetadata())
-        const baseName = fileName !== '' ? fileName : (mode === 'table' ? (table.moduleName || 'fsm_generated') + '.v' : 'fsm-diagram.v')
-        const suggestedName = /\.(v|sv|vh)$/i.test(baseName) ? baseName : baseName.replace(/\.[^./\\]+$/, '') + '.v'
         try {
-          if (fileHandleRef.current !== null) {
-            await writeFileHandle(fileHandleRef.current, text)
-            noteSaved()
-            return
-          }
-          if (typeof window !== 'undefined' && typeof window.showSaveFilePicker === 'function') {
-            try {
-              const handle = await window.showSaveFilePicker({ suggestedName })
-              await writeFileHandle(handle, text)
-              fileHandleRef.current = handle
-              noteSaved()
-              return
-            } catch (error) {
-              if (error !== null && error !== undefined && error.name === 'AbortError') return
-            }
-          }
-          downloadTextFile(text, suggestedName, 'text/plain;charset=utf-8')
-          noteSaved()
+          await saveFileWithPicker(projectHandleRef, projectSuggestedName(), text, 'application/json;charset=utf-8')
+        } catch (error) {
+          setSaveNote(t('saveFailed'))
+          if (saveTimer.current !== null) window.clearTimeout(saveTimer.current)
+          saveTimer.current = window.setTimeout(() => setSaveNote(''), 2400)
+        }
+      }
+
+      const exportVerilog = async () => {
+        const source = mode === 'table' ? generatedCode : code
+        try {
+          await saveFileWithPicker(designHandleRef, verilogSuggestedName(), source.replace(/\s+$/, '') + '\n', 'text/plain;charset=utf-8')
         } catch (error) {
           setSaveNote(t('saveFailed'))
           if (saveTimer.current !== null) window.clearTimeout(saveTimer.current)
@@ -4896,10 +4969,11 @@ body[data-ds-dark-theme] .vfsm-page {
               onClick: openProjectFile,
             }, t('openFile')),
             h('input', {
-              ref: fileInput, type: 'file', accept: '.v,.sv,.vh,.txt', style: { display: 'none' },
+              ref: fileInput, type: 'file', accept: '.vfsm.json,.json,.v,.sv,.vh,.txt', style: { display: 'none' },
               onChange: onFilePicked,
             }),
             h('button', { type: 'button', className: 'vfsm-btn', onClick: saveProject, title: t('saveProject') }, t('saveProject')),
+            h('button', { type: 'button', className: 'vfsm-btn', onClick: exportVerilog, title: t('exportVerilog') }, t('exportVerilog')),
             saveNote === '' ? null : h('span', { className: 'vfsm-hint-inline vfsm-save-note' }, saveNote),
             popupError === '' ? null : h('span', { className: 'vfsm-hint-inline vfsm-save-note' }, popupError),
             h('button', { type: 'button', className: 'vfsm-btn', onClick: loadSample }, t('sample')))),

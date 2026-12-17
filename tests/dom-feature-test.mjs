@@ -393,30 +393,47 @@ const blobText = (blob) => new Promise((resolve, reject) => {
   reader.readAsText(blob)
 })
 let savedBlob = null
+let capturedDownload = ''
 const originalCreate = win.URL.createObjectURL
 const originalRevoke = win.URL.revokeObjectURL
 const originalAnchorClick = win.HTMLAnchorElement.prototype.click
 win.URL.createObjectURL = (blob) => { savedBlob = blob; return 'blob:mock' }
 win.URL.revokeObjectURL = () => {}
-win.HTMLAnchorElement.prototype.click = function captureDownload() {}
+win.HTMLAnchorElement.prototype.click = function captureDownload() { capturedDownload = this.download }
 try {
   click(byText('.vfsm-actions .vfsm-btn', 'saveProject'))
   assert.ok(savedBlob !== null, 'save did not produce a file')
+  assert.ok(capturedDownload.endsWith('.vfsm.json'), 'project file must be a separate .vfsm.json: ' + capturedDownload)
   const projectText = await blobText(savedBlob)
-  assert.ok(projectText.includes('// @vfsm-project-begin'), 'saved project has no metadata block')
-  assert.ok(projectText.includes('edgeStyles'), 'saved project has no edge style metadata')
-  assert.ok(/module\s+\w+/.test(projectText), 'saved project has no Verilog')
+  assert.ok(projectText.trim().startsWith('{'), 'project file must be plain JSON, not Verilog with comments')
+  assert.ok(!projectText.includes('@vfsm-project-begin'), 'project file must not embed metadata into Verilog')
+  const projectJson = JSON.parse(projectText)
+  assert.ok(/module\s+\w+/.test(projectJson.code), 'saved project must carry the Verilog source')
+  assert.equal(projectJson.edgeStyles[Object.keys(projectJson.edgeStyles)[0]].dash, 'dashed')
   const loaded = internals.parseProjectFile(projectText)
-  assert.equal(loaded.metadata.edgeStyles[Object.keys(loaded.metadata.edgeStyles)[0]].dash, 'dashed')
+  assert.equal(loaded.kind, 'project')
   const fileInput = q('.vfsm-actions input[type="file"]')
   await act(async () => {
-    TestUtils.Simulate.change(fileInput, { target: { files: [{ name: 'saved.v', text: async () => projectText }] } })
+    TestUtils.Simulate.change(fileInput, { target: { files: [{ name: 'saved.vfsm.json', text: async () => projectText }] } })
     await new Promise(resolve => win.setTimeout(resolve, 30))
   })
   assert.ok(findStartEdge() !== undefined, 'reopened project lost the diagram')
   assert.ok(styledLineStyle().includes('stroke-dasharray:7 5'),
     'reopened project did not restore the custom style: ' + styledLineStyle())
-  console.log('project save/open: OK')
+  // Saving the reopened project again keeps a sane project file name.
+  click(byText('.vfsm-actions .vfsm-btn', 'saveProject'))
+  assert.ok(capturedDownload.endsWith('.vfsm.json') && !capturedDownload.includes('.vfsm.vfsm.json'),
+    'project file name got duplicated: ' + capturedDownload)
+  // Exporting Verilog stays clean: pure source, no diagram metadata.
+  savedBlob = null
+  click(byText('.vfsm-actions .vfsm-btn', 'exportVerilog'))
+  assert.ok(savedBlob !== null, 'export did not produce a file')
+  assert.ok(/\.(v|sv)$/.test(capturedDownload), 'exported design file must be .v/.sv: ' + capturedDownload)
+  const exportedText = await blobText(savedBlob)
+  assert.ok(!exportedText.includes('@vfsm-project-begin') && !exportedText.includes('"format"'),
+    'exported Verilog must not contain project metadata')
+  assert.equal(exportedText.trim(), loaded.code.trim())
+  console.log('project save/open + separate Verilog export: OK')
 } finally {
   win.URL.createObjectURL = originalCreate
   win.URL.revokeObjectURL = originalRevoke
