@@ -99,7 +99,7 @@ click(byText('.vfsm-seg-btn', 'modeTable'))
 assert.ok(q('.vfsm-table-editor') !== null, 'table editor did not open')
 assert.ok(svgMarkup().includes('data-state="IDLE"'), 'table diagram missing')
 const rows = qa('.vfsm-rows .vfsm-row').filter((row) => !row.classList.contains('vfsm-row-head'))
-assert.equal(rows.length, 4, 'default table rows missing')
+assert.equal(rows.length, 5, 'table should show the transitions of the imported code')
 const inputs = rows[0].querySelectorAll('input')
 assert.equal(inputs.length, 3)
 setInput(inputs[2], 'DONE')
@@ -126,7 +126,7 @@ Object.defineProperty(win.navigator, 'clipboard', {
 })
 click(byText('.vfsm-gen-head .vfsm-btn', 'copyVerilog'))
 await new Promise((resolve) => win.setTimeout(resolve, 0))
-assert.ok(copiedText !== null && copiedText.includes('module fsm_generated'), 'copy did not write the generated Verilog')
+assert.ok(copiedText !== null && copiedText.includes('module fsm_demo'), 'copy did not write the generated Verilog')
 
 // numbering toggle on the table diagram
 click(byText('.vfsm-tools .vfsm-btn', 'labelNumber'))
@@ -439,6 +439,72 @@ try {
   win.URL.revokeObjectURL = originalRevoke
   win.HTMLAnchorElement.prototype.click = originalAnchorClick
 }
+
+// ---------------------------------------------------------------------------
+// Code and table stay in sync; diagram customizations survive mode switches
+// ---------------------------------------------------------------------------
+click(byText('.vfsm-seg-btn', 'modeCode'))
+setTextarea(q('.vfsm-code'), SAMPLE)
+const idStartEdge = () => qa('.vfsm-edge').find((edge) => {
+  const title = edge.querySelector('title')
+  return title !== null && title.textContent.startsWith('IDLE → START')
+})
+const idStartStyle = () => idStartEdge().querySelector('.vfsm-edge-line').getAttribute('style')
+assert.ok(idStartStyle().includes('stroke-dasharray:7 5'), 'custom style missing before mode switch')
+click(byText('.vfsm-seg-btn', 'modeTable'))
+const syncedRows = qa('.vfsm-rows .vfsm-row').filter((row) => !row.classList.contains('vfsm-row-head'))
+assert.equal(syncedRows.length, 5, 'table did not follow the imported Verilog')
+const syncedInputs = syncedRows[0].querySelectorAll('input')
+assert.equal(syncedInputs[0].value, 'IDLE')
+assert.equal(syncedInputs[1].value, 'start')
+assert.equal(syncedInputs[2].value, 'START')
+assert.ok(idStartStyle().includes('stroke-dasharray:7 5'),
+  'diagram customization disappeared after switching to the table')
+setInput(syncedInputs[1], 'begin')
+click(byText('.vfsm-seg-btn', 'modeCode'))
+assert.ok(q('.vfsm-code').value.includes('if (begin)'), 'table edit did not reach the Verilog code')
+assert.ok(idStartStyle().includes('stroke-dasharray:7 5'),
+  'diagram customization disappeared after a table edit')
+setTextarea(q('.vfsm-code'), q('.vfsm-code').value.replace('if (begin)', 'if (launch)'))
+click(byText('.vfsm-seg-btn', 'modeTable'))
+const codeEditedRows = qa('.vfsm-rows .vfsm-row').filter((row) => !row.classList.contains('vfsm-row-head'))
+assert.equal(codeEditedRows[0].querySelectorAll('input')[1].value, 'launch',
+  'code edit did not reach the table')
+assert.ok(idStartStyle().includes('stroke-dasharray:7 5'),
+  'diagram customization disappeared after editing the code')
+
+// Multi-module file: viewing the table must not rewrite the design, and an
+// edited table only replaces the module it came from.
+const twoModules = `
+module fsm_a (input clk, rst, go, output reg [1:0] s);
+  localparam A0 = 2'd0, A1 = 2'd1;
+  reg [1:0] sn;
+  always @(posedge clk) if (rst) s <= A0; else s <= sn;
+  always @(*) begin case (s) A0: sn = go ? A1 : A0; A1: sn = A0; endcase end
+endmodule
+module fsm_b (input clk, rst, go, output reg [1:0] t);
+  localparam B0 = 2'd0, B1 = 2'd1;
+  reg [1:0] tn;
+  always @(posedge clk) if (rst) t <= B0; else t <= tn;
+  always @(*) begin case (t) B0: tn = go ? B1 : B0; B1: tn = B0; endcase end
+endmodule`
+click(byText('.vfsm-seg-btn', 'modeCode'))
+setTextarea(q('.vfsm-code'), twoModules)
+click(byText('.vfsm-seg-btn', 'modeTable'))
+const multiRows = qa('.vfsm-rows .vfsm-row').filter((row) => !row.classList.contains('vfsm-row-head'))
+assert.ok(multiRows.length > 0, 'table missing for multi-module file')
+click(byText('.vfsm-seg-btn', 'modeCode'))
+assert.equal(q('.vfsm-code').value.trim(), twoModules.trim(),
+  'viewing the table without edits must not rewrite the design file')
+click(byText('.vfsm-seg-btn', 'modeTable'))
+const multiInputs = qa('.vfsm-rows .vfsm-row').filter((row) => !row.classList.contains('vfsm-row-head'))[0].querySelectorAll('input')
+setInput(multiInputs[2], 'DONE_TARGET')
+click(byText('.vfsm-seg-btn', 'modeCode'))
+const mergedCode = q('.vfsm-code').value
+assert.ok(mergedCode.includes('module fsm_a') && mergedCode.includes('module fsm_b'),
+  'editing the table dropped another module from the file')
+assert.ok(mergedCode.includes('DONE_TARGET'), 'table edit missing from the merged design')
+console.log('code/table sync: OK')
 
 // ---------------------------------------------------------------------------
 // Fullscreen toggle keeps the diagram usable and Escape exits the overlay

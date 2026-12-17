@@ -17,7 +17,7 @@ const module = captured.factory((spec) => {
 const internals = module.__internals
 const {
   parseVerilog, generateVerilogFromTable, parseTransitionTableText, buildConditionNumbering,
-  serializeProjectFile, parseProjectFile,
+  serializeProjectFile, parseProjectFile, tableFromFsm,
   svgDocument, layoutFsm, sessionState, sanitizeIdentifier,
 } = internals
 
@@ -297,6 +297,38 @@ const styledGroup = [...styledSvg.matchAll(/<g class="vfsm-edge[^>]*data-edge="(
 assert.ok(styledGroup !== undefined, 'styled edge group missing')
 assert.ok(styledGroup[2].includes('fill:#ff0000'), 'styled edge label/arrow did not follow the custom colour')
 console.log('edge style rendering: OK')
+// FSM -> table conversion keeps priority semantics and regenerates the same FSM.
+const syncSampleCode = `module sync_demo(input clk, input rst_n, input start, input done, output reg [1:0] state_current);
+localparam IDLE = 2'b00, START = 2'b01, RUN = 2'b10, STOP = 2'b11;
+reg [1:0] state_next;
+always @(posedge clk or negedge rst_n) begin
+  if (!rst_n) state_current <= IDLE; else state_current <= state_next;
+end
+always @(*) begin
+  state_next = state_current;
+  case (state_current)
+    IDLE: if (start) state_next = START;
+    START: if (done) state_next = RUN; else state_next = START;
+    RUN: if (done) state_next = STOP;
+    STOP: state_next = IDLE;
+    default: state_next = IDLE;
+  endcase
+end
+endmodule`
+const sampleFsm = parseVerilog(syncSampleCode).fsms[0]
+const derivedTable = tableFromFsm(sampleFsm)
+assert.equal(derivedTable.moduleName, 'sync_demo')
+assert.equal(derivedTable.stateVar, 'state_current')
+assert.equal(derivedTable.rows.length, 5)
+assert.equal(JSON.stringify(derivedTable.rows[1]), JSON.stringify({ from: 'START', cond: 'done', to: 'RUN' }))
+assert.equal(JSON.stringify(derivedTable.rows[2]), JSON.stringify({ from: 'START', cond: '', to: 'START' }),
+  'inherited else condition should become an empty fallback condition')
+const regenerated = generateVerilogFromTable(derivedTable)
+const regeneratedFsm = parseVerilog(regenerated.code).fsms[0]
+assert.equal(regeneratedFsm.id, sampleFsm.id, 'table round trip must keep the FSM identity so diagram edits survive')
+assert.equal(JSON.stringify(tableFromFsm(regeneratedFsm).rows), JSON.stringify(derivedTable.rows),
+  'table -> Verilog -> table must be stable')
+console.log('fsm/table conversion: OK')
 console.log('edge colours: OK')
 console.log('ALL FEATURE TESTS PASSED (incl. edge colours)')
 

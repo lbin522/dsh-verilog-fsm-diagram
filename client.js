@@ -2391,6 +2391,7 @@ window.__ModuleLoader__.load({
       copied: 'Copied',
       openInCode: 'Open in code mode',
       tableEmpty: 'Add at least one transition to generate Verilog.',
+      tableMultiFsmWarn: 'This module contains several FSMs. Editing the table regenerates this whole module from the selected FSM; back up the file first if the other FSMs must be kept.',
       labelNumber: 'Condition numbers',
       fullscreen: 'Fullscreen',
       resetRoutes: 'Reset edge routes',
@@ -2496,6 +2497,7 @@ window.__ModuleLoader__.load({
       copied: '已复制',
       openInCode: '在代码模式打开',
       tableEmpty: '至少添加一条跳转才能生成 Verilog。',
+      tableMultiFsmWarn: '当前模块包含多个状态机；编辑表格并切回代码时会用当前状态机重新生成整个模块，如需保留同模块其它状态机请先备份。',
       labelNumber: '条件编号',
       fullscreen: '全屏',
       resetRoutes: '重置连线',
@@ -2732,6 +2734,7 @@ html[data-platform='darwin'] .vfsm-page { padding-top: var(--dsh-frame-top-clear
 .vfsm-swatch-custom { display: inline-flex; width: 22px; height: 22px; border-radius: 50%; overflow: hidden; border: 1px solid var(--dsw-alias-border-l2); cursor: pointer; }
 .vfsm-swatch-custom input { width: 32px; height: 32px; padding: 0; border: 0; background: transparent; cursor: pointer; }
 .vfsm-save-note { color: var(--dsw-alias-brand-primary); }
+.vfsm-sync-warn { color: var(--dsw-alias-state-warn-primary); margin: 0; }
 .vfsm-standalone-away { position: relative; }
 .vfsm-canvas-all { cursor: default; background-image: none; overflow: auto; }
 .vfsm-all-grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(340px, 1fr)); gap: 12px; padding: 12px; }
@@ -3391,6 +3394,58 @@ body[data-ds-dark-theme] .vfsm-page {
       return { numberMap, legend }
     }
 
+    /** Drop higher-priority conditions repeated (negated) in a lower branch. */
+    function shortenTableCondition(raw, inherited) {
+      const text = (raw || '').trim()
+      if (text === '') return ''
+      const parts = text.split(' && ').map(part => part.trim()).filter(part => part !== '')
+      const remaining = parts.filter((part) => {
+        for (const previous of inherited) {
+          if (previous === '') continue
+          if (part === previous || part === '!' + previous || part === '!(' + previous + ')') return false
+          if (part === '!' + previous.replace(/^\((.*)\)$/, '$1')) return false
+        }
+        return true
+      })
+      return remaining.join(' && ')
+    }
+
+    /** Replace one module block in a source file with generated code. */
+    function replaceModuleInSource(source, moduleName, generated) {
+      if (typeof moduleName !== 'string' || moduleName === '' || moduleName === 'snippet') return null
+      const safe = moduleName.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')
+      const match = new RegExp('\\bmodule\\s+' + safe + '\\b').exec(source)
+      if (match === null) return null
+      const endIndex = source.indexOf('endmodule', match.index)
+      if (endIndex < 0) return null
+      return source.slice(0, match.index) + generated.trim() + source.slice(endIndex + 'endmodule'.length)
+    }
+
+    /** Convert one FSM model back into the editable transition table. */
+    function tableFromFsm(fsm) {
+      const rows = []
+      const inheritedByFrom = new Map()
+      for (const transition of fsm.transitions) {
+        if (!inheritedByFrom.has(transition.from)) inheritedByFrom.set(transition.from, [])
+        const inherited = inheritedByFrom.get(transition.from)
+        if (transition.labels.length === 0) {
+          rows.push({ from: transition.from, cond: '', to: transition.to })
+          continue
+        }
+        const shortened = []
+        for (const label of transition.labels) shortened.push(shortenTableCondition(label, inherited))
+        for (const condition of shortened) rows.push({ from: transition.from, cond: condition, to: transition.to })
+        for (const condition of shortened) if (condition !== '') inherited.push(condition)
+      }
+      return {
+        moduleName: fsm.moduleName || 'fsm_generated',
+        stateVar: fsm.stateVar || 'state_current',
+        clock: fsm.clock || 'clk',
+        reset: fsm.resetSignal || 'rst_n',
+        rows,
+      }
+    }
+
     /**
      * The Verilog FSM panel: a source editor or transition-table editor on the
      * left, the extracted diagram and state table on the right.
@@ -3401,6 +3456,7 @@ body[data-ds-dark-theme] .vfsm-page {
       const [code, setCode] = useState(sessionState.code)
       const [fileName, setFileName] = useState(sessionState.fileName)
       const [table, setTable] = useState(() => sessionState.table)
+      const [tableSynced, setTableSynced] = useState(sessionState.tableSynced === true)
       const [importOpen, setImportOpen] = useState(false)
       const [importText, setImportText] = useState('')
       const [importError, setImportError] = useState('')
@@ -3439,6 +3495,10 @@ body[data-ds-dark-theme] .vfsm-page {
       const fitKey = useRef('')
       const copyTimer = useRef(null)
 
+      useEffect(() => {
+        sessionState.tableSynced = tableSynced
+      }, [tableSynced])
+
       useEffect(() => () => {
         if (copyTimer.current !== null) window.clearTimeout(copyTimer.current)
         if (saveTimer.current !== null) window.clearTimeout(saveTimer.current)
@@ -3450,7 +3510,10 @@ body[data-ds-dark-theme] .vfsm-page {
         [mode, table],
       )
       const generatedCode = generated === null ? '' : generated.code
-      const sourceCode = mode === 'table' ? generatedCode : code
+      // The hidden Verilog state always carries the synced code; the table
+      // view only uses the table generator for the rendered diagram.
+      const activeSource = code
+      const sourceCode = mode === 'table' && !tableSynced ? generatedCode : code
       const parsed = useMemo(() => {
         if (sourceCode.trim() === '') return { modules: [], fsms: [], warnings: [], hints: [] }
         return parseVerilog(sourceCode)
@@ -3459,6 +3522,32 @@ body[data-ds-dark-theme] .vfsm-page {
       const allView = viewAll && fsms.length > 1
       const activeIndex = fsms.length === 0 ? 0 : Math.min(fsmIndex, fsms.length - 1)
       const current = fsms.length === 0 ? null : fsms[activeIndex]
+
+      // Keep the transition table in sync with the parsed FSM: always in code
+      // mode, and in table mode while the table has not been edited locally.
+      useEffect(() => {
+        if (current === null) {
+          if (mode === 'code') {
+            setTable((previous) => {
+              if (previous.rows.length === 0) return previous
+              const next = { ...previous, rows: [] }
+              sessionState.table = next
+              return next
+            })
+            setTableSynced(true)
+          }
+          return
+        }
+        if (mode === 'table' && !tableSynced) return
+        const nextTable = tableFromFsm(current)
+        setTable(nextTable)
+        sessionState.table = nextTable
+        setTableSynced(true)
+      }, [mode, current, sourceCode, tableSynced])
+      const sameModuleFsmCount = useMemo(() => {
+        if (mode !== 'table' || current === null) return 0
+        return parseVerilog(code).fsms.filter(fsm => fsm.moduleName === current.moduleName).length
+      }, [mode, code, current])
       const numberingInfo = useMemo(
         () => (current === null ? { numberMap: {}, legend: [] } : buildConditionNumbering(current)),
         [current],
@@ -3642,9 +3731,33 @@ body[data-ds-dark-theme] .vfsm-page {
       }
 
       const switchMode = (nextMode) => {
+        if (nextMode === mode) return
+        if (nextMode === 'table') {
+          // Entering the table view shows the transitions of the current FSM.
+          if (current !== null) {
+            const nextTable = tableFromFsm(current)
+            setTable(nextTable)
+            sessionState.table = nextTable
+            setTableSynced(true)
+          }
+        } else {
+          // updateTable already kept the Verilog source in sync with edits.
+          if (mode === 'table') {
+            const target = current
+            const list = parseVerilog(code).fsms
+            let index = target === null
+              ? 0
+              : list.findIndex(fsm => fsm.moduleName === target.moduleName && fsm.stateVar === target.stateVar)
+            if (index < 0) index = 0
+            setFsmIndex(index)
+            sessionState.fsmIndex = index
+          }
+          setTableSynced(true)
+        }
         setMode(nextMode)
         sessionState.mode = nextMode
         setSelected(null)
+        setSelectedEdge(null)
       }
 
       const loadSample = () => {
@@ -3700,6 +3813,7 @@ body[data-ds-dark-theme] .vfsm-page {
         setSelectedEdge(null)
         setShowTable(false)
         sessionState.showTable = false
+        setTableSynced(metadata.tableSynced === true)
         if (metadata.numbering === true) {
           setNumbering(true)
           sessionState.numbering = true
@@ -3797,6 +3911,15 @@ body[data-ds-dark-theme] .vfsm-page {
       const updateTable = (nextTable) => {
         setTable(nextTable)
         sessionState.table = nextTable
+        setTableSynced(false)
+        // Keep the hidden Verilog source in step with every table edit. Only
+        // the module owning the current FSM is replaced; other modules in the
+        // same file are preserved.
+        const generatedNext = generateVerilogFromTable(nextTable)
+        const owner = current === null ? nextTable.moduleName : current.moduleName
+        const merged = replaceModuleInSource(code, owner, generatedNext.code)
+        const nextCode = merged === null ? generatedNext.code : merged
+        if (nextCode !== code) changeCode(nextCode, fileName)
       }
 
       const setTableField = (field, value) => {
@@ -3834,10 +3957,14 @@ body[data-ds-dark-theme] .vfsm-page {
 
       const openGeneratedInCode = () => {
         if (generatedCode === '') return
+        const targetModule = current === null ? '' : current.moduleName
+        const targetStateVar = current === null ? '' : current.stateVar
+        const list = parseVerilog(activeSource).fsms
+        let index = list.findIndex(fsm => fsm.moduleName === targetModule && fsm.stateVar === targetStateVar)
+        if (index < 0) index = 0
         switchMode('code')
-        setFsmIndex(0)
-        sessionState.fsmIndex = 0
-        changeCode(generatedCode, '')
+        setFsmIndex(index)
+        sessionState.fsmIndex = index
       }
 
       const copyVerilog = async () => {
@@ -4454,6 +4581,7 @@ body[data-ds-dark-theme] .vfsm-page {
         nodeOffsets,
         connectionOffsets,
         labelPlacements,
+        tableSynced,
         fsmIndex,
         showTable,
         showVerilog,
@@ -4531,8 +4659,7 @@ body[data-ds-dark-theme] .vfsm-page {
       }
 
       const saveProject = async () => {
-        const source = mode === 'table' ? generatedCode : code
-        const text = serializeProjectFile(source, buildProjectMetadata())
+        const text = serializeProjectFile(activeSource, buildProjectMetadata())
         try {
           await saveFileWithPicker(projectHandleRef, projectSuggestedName(), text, 'application/json;charset=utf-8')
         } catch (error) {
@@ -4543,9 +4670,8 @@ body[data-ds-dark-theme] .vfsm-page {
       }
 
       const exportVerilog = async () => {
-        const source = mode === 'table' ? generatedCode : code
         try {
-          await saveFileWithPicker(designHandleRef, verilogSuggestedName(), source.replace(/\s+$/, '') + '\n', 'text/plain;charset=utf-8')
+          await saveFileWithPicker(designHandleRef, verilogSuggestedName(), activeSource.replace(/\s+$/, '') + '\n', 'text/plain;charset=utf-8')
         } catch (error) {
           setSaveNote(t('saveFailed'))
           if (saveTimer.current !== null) window.clearTimeout(saveTimer.current)
@@ -4659,6 +4785,9 @@ body[data-ds-dark-theme] .vfsm-page {
         }))
 
       const tableEditor = h('div', { className: 'vfsm-table-editor' },
+        sameModuleFsmCount > 1
+          ? h('div', { className: 'vfsm-hint vfsm-sync-warn' }, t('tableMultiFsmWarn'))
+          : null,
         h('div', { className: 'vfsm-fields' },
           field(t('moduleName'), table.moduleName, value => setTableField('moduleName', value)),
           field(t('stateReg'), table.stateVar, value => setTableField('stateVar', value)),
@@ -5023,6 +5152,7 @@ body[data-ds-dark-theme] .vfsm-page {
       connectionOffsets: {},
       labelPlacements: {},
       showVerilog: true,
+      tableSynced: false,
       table: createDefaultTable(),
     }
 
@@ -5162,6 +5292,7 @@ body[data-ds-dark-theme] .vfsm-page {
         svgDocument,
         wrapLabel,
         buildConditionNumbering,
+        tableFromFsm,
         generateVerilogFromTable,
         parseTransitionTableText,
         serializeProjectFile,

@@ -1,8 +1,8 @@
 {
   "name": "@local/verilog-fsm-diagram",
-  "version": "2.2.0",
+  "version": "2.3.0",
   "private": true,
-  "description": "Convert Verilog FSMs into interactive state diagrams, save them as maintainable project files, customize condition labels and edge styles, generate synthesizable Verilog from editable transition tables, and open the panel in its own window.",
+  "description": "Convert Verilog FSMs into interactive state diagrams, keep the Verilog source and transition table in sync, save diagrams in separate maintainable project files, customize labels and edge styles, generate synthesizable Verilog from editable transition tables, and open the panel in its own window.",
   "type": "module",
   "exports": {
     ".": "./index.js",
