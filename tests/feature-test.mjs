@@ -17,6 +17,7 @@ const module = captured.factory((spec) => {
 const internals = module.__internals
 const {
   parseVerilog, generateVerilogFromTable, parseTransitionTableText, buildConditionNumbering,
+  serializeProjectFile, parseProjectFile,
   svgDocument, layoutFsm, sessionState, sanitizeIdentifier,
 } = internals
 
@@ -245,6 +246,43 @@ const embeddedSvg = svgDocument(embeddedDiagram, {
 assert.ok(embeddedSvg.includes('class="vfsm-label-rect is-number"'), 'numbered chips are not marked as embedded')
 assert.ok(!plainSvg.includes('vfsm-label-rect is-number'), 'text chips must keep the bordered style')
 console.log('embedded numbering: OK')
+// Project file round trip: Verilog stays readable, metadata comes back typed.
+const projectMeta = {
+  format: 'dsh-verilog-fsm-project',
+  version: 1,
+  fileName: 'sample.v',
+  mode: 'code',
+  numbering: true,
+  edgeStyles: { ['IDLE\u0000START']: { color: '#ff0000', dash: 'dashed', width: 2 } },
+  nodeOffsets: { ['IDLE']: { x: 20, y: -10 } },
+  labelPlacements: { ['IDLE\u0000START']: { percent: 0.3, offset: 12 } },
+}
+const projectText = serializeProjectFile(generated.code, projectMeta)
+assert.ok(projectText.includes('// @vfsm-project-begin') && projectText.includes('// @vfsm-project-end'))
+assert.ok(projectText.startsWith(generated.code.trim()))
+const projectRound = parseProjectFile(projectText)
+assert.equal(projectRound.code.trim(), generated.code.trim())
+assert.equal(projectRound.metadata.format, 'dsh-verilog-fsm-project')
+assert.equal(projectRound.metadata.numbering, true)
+assert.equal(projectRound.metadata.edgeStyles['IDLE\u0000START'].color, '#ff0000')
+assert.equal(projectRound.metadata.nodeOffsets.IDLE.x, 20)
+const plainRound = parseProjectFile(generated.code)
+assert.equal(plainRound.metadata, null)
+assert.equal(plainRound.code, generated.code)
+console.log('project file round trip: OK')
+
+// Per-edge custom colour / dash / width flow into the SVG and its label.
+const styledSvg = svgDocument(diagram, {
+  colors, selected: '', labels: {}, palette: customPalette,
+  edgeStyles: { ['IDLE\u0000START']: { color: '#ff0000', dash: 'dashed', width: 2 } },
+})
+assert.ok(styledSvg.includes('stroke:#ff0000;stroke-dasharray:7 5;stroke-width:2'),
+  'custom edge style missing from SVG')
+const styledGroup = [...styledSvg.matchAll(/<g class="vfsm-edge[^>]*data-edge="(\d+)"[^>]*>([\s\S]*?)<\/g>/g)]
+  .find(match => match[2].includes('stroke:#ff0000'))
+assert.ok(styledGroup !== undefined, 'styled edge group missing')
+assert.ok(styledGroup[2].includes('fill:#ff0000'), 'styled edge label/arrow did not follow the custom colour')
+console.log('edge style rendering: OK')
 console.log('edge colours: OK')
 console.log('ALL FEATURE TESTS PASSED (incl. edge colours)')
 

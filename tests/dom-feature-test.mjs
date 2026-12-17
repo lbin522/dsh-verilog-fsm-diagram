@@ -9,6 +9,7 @@ const nodeRequire = createRequire(import.meta.url)
 const { JSDOM, VirtualConsole } = nodeRequire((process.env.DSH_CHECKOUT || '/root/dsh') + '/node_modules/jsdom')
 const React = nodeRequire((process.env.DSH_CHECKOUT || '/root/dsh') + '/node_modules/.pnpm/react@18.3.1/node_modules/react')
 const ReactDOMClient = nodeRequire((process.env.DSH_CHECKOUT || '/root/dsh') + '/node_modules/.pnpm/react-dom@18.3.1_react@18.3.1/node_modules/react-dom/client')
+const ReactDOM = nodeRequire((process.env.DSH_CHECKOUT || '/root/dsh') + '/node_modules/.pnpm/react-dom@18.3.1_react@18.3.1/node_modules/react-dom')
 const TestUtils = nodeRequire((process.env.DSH_CHECKOUT || '/root/dsh') + '/node_modules/.pnpm/react-dom@18.3.1_react@18.3.1/node_modules/react-dom/test-utils')
 const act = React.act ?? TestUtils.act
 
@@ -43,6 +44,7 @@ const sandbox = {
 vm.runInNewContext(source, sandbox)
 const module = captured.factory((spec) => {
   if (spec === 'react') return React
+  if (spec === 'react-dom') return ReactDOM
   throw new Error('unexpected require: ' + spec)
 })
 const registrations = []
@@ -362,6 +364,66 @@ assert.ok(Math.abs(labelReset.x - labelBefore.x) < 0.6 && Math.abs(labelReset.y 
 console.log('label position drag: OK')
 
 // ---------------------------------------------------------------------------
+// Clicking an edge opens the style panel; colour / dash / width apply
+// ---------------------------------------------------------------------------
+hit = findStartEdge()
+pointer('pointerdown', q('.vfsm-canvas'), { x: 10, y: 10 })
+pointer('pointerup', q('.vfsm-canvas'), { x: 10, y: 10 })
+assert.ok(q('.vfsm-edge-style') !== null, 'clicking an edge did not open the style panel')
+const firstSwatch = q('.vfsm-edge-style .vfsm-swatch')
+const customColor = firstSwatch.getAttribute('title')
+click(firstSwatch)
+const styledLineStyle = () => findStartEdge().querySelector('.vfsm-edge-line').getAttribute('style')
+assert.ok(styledLineStyle().includes('stroke:' + customColor), 'swatch colour was not applied: ' + styledLineStyle())
+const styledLabelFill = findStartEdge().querySelector('.vfsm-label-text').getAttribute('style')
+assert.ok(styledLabelFill.includes('fill:' + customColor), 'edge label did not follow the custom colour')
+click(byText('.vfsm-edge-style .vfsm-seg-btn', 'edgeDashed'))
+assert.ok(styledLineStyle().includes('stroke-dasharray:7 5'), 'dashed style missing: ' + styledLineStyle())
+click(byText('.vfsm-edge-style .vfsm-seg-btn', '2'))
+assert.ok(styledLineStyle().includes('stroke-width:2'), 'line width missing: ' + styledLineStyle())
+console.log('edge style panel: OK')
+
+// ---------------------------------------------------------------------------
+// Save produces a project file; opening it restores the custom edge style
+// ---------------------------------------------------------------------------
+const blobText = (blob) => new Promise((resolve, reject) => {
+  const reader = new win.FileReader()
+  reader.onload = () => resolve(reader.result)
+  reader.onerror = () => reject(reader.error)
+  reader.readAsText(blob)
+})
+let savedBlob = null
+const originalCreate = win.URL.createObjectURL
+const originalRevoke = win.URL.revokeObjectURL
+const originalAnchorClick = win.HTMLAnchorElement.prototype.click
+win.URL.createObjectURL = (blob) => { savedBlob = blob; return 'blob:mock' }
+win.URL.revokeObjectURL = () => {}
+win.HTMLAnchorElement.prototype.click = function captureDownload() {}
+try {
+  click(byText('.vfsm-actions .vfsm-btn', 'saveProject'))
+  assert.ok(savedBlob !== null, 'save did not produce a file')
+  const projectText = await blobText(savedBlob)
+  assert.ok(projectText.includes('// @vfsm-project-begin'), 'saved project has no metadata block')
+  assert.ok(projectText.includes('edgeStyles'), 'saved project has no edge style metadata')
+  assert.ok(/module\s+\w+/.test(projectText), 'saved project has no Verilog')
+  const loaded = internals.parseProjectFile(projectText)
+  assert.equal(loaded.metadata.edgeStyles[Object.keys(loaded.metadata.edgeStyles)[0]].dash, 'dashed')
+  const fileInput = q('.vfsm-actions input[type="file"]')
+  await act(async () => {
+    TestUtils.Simulate.change(fileInput, { target: { files: [{ name: 'saved.v', text: async () => projectText }] } })
+    await new Promise(resolve => win.setTimeout(resolve, 30))
+  })
+  assert.ok(findStartEdge() !== undefined, 'reopened project lost the diagram')
+  assert.ok(styledLineStyle().includes('stroke-dasharray:7 5'),
+    'reopened project did not restore the custom style: ' + styledLineStyle())
+  console.log('project save/open: OK')
+} finally {
+  win.URL.createObjectURL = originalCreate
+  win.URL.revokeObjectURL = originalRevoke
+  win.HTMLAnchorElement.prototype.click = originalAnchorClick
+}
+
+// ---------------------------------------------------------------------------
 // Fullscreen toggle keeps the diagram usable and Escape exits the overlay
 // ---------------------------------------------------------------------------
 click(toolbarButton('fullscreen'))
@@ -375,6 +437,34 @@ viewPane = q('.vfsm-view')
 assert.ok(!viewPane.classList.contains('is-fullscreen'), 'Escape did not leave fullscreen')
 assert.equal(win.document.body.style.overflow, '')
 console.log('fullscreen interaction: OK')
+
+// ---------------------------------------------------------------------------
+// Opening in an independent window moves the panel there; closing brings it back
+// ---------------------------------------------------------------------------
+const popupDom = new JSDOM('<!doctype html><html><body></body></html>', { url: 'http://localhost/popup' })
+const popupDocument = popupDom.window.document
+const popupHandlers = {}
+const popup = {
+  document: popupDocument,
+  closed: false,
+  focus() {},
+  addEventListener(type, handler) { popupHandlers[type] = handler },
+  close() { this.closed = true },
+}
+const originalWindowOpen = win.open
+win.open = () => popup
+try {
+  click(toolbarButton('openInWindow'))
+  assert.ok(q('.vfsm-standalone-away') !== null, 'main panel did not show the standalone placeholder')
+  assert.ok(popupDocument.querySelector('.vfsm-header') !== null, 'standalone window did not render the panel')
+  assert.ok(popupDocument.querySelector('.vfsm-canvas-inner svg') !== null, 'standalone window has no diagram')
+  act(() => { if (typeof popupHandlers.beforeunload === 'function') popupHandlers.beforeunload() })
+  assert.equal(q('.vfsm-standalone-away'), null, 'main panel did not return after closing the window')
+  assert.ok(q('.vfsm-header') !== null, 'main panel content missing after returning')
+  console.log('standalone window portal: OK')
+} finally {
+  win.open = originalWindowOpen
+}
 
 // ---------------------------------------------------------------------------
 // Generated Verilog round trip from the imported table

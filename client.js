@@ -4,6 +4,8 @@ window.__ModuleLoader__.load({
     const React = require('react')
     const { useState, useMemo, useRef, useEffect, useCallback } = React
     const h = React.createElement
+    let ReactDOM = null
+    try { ReactDOM = require('react-dom') } catch (error) { ReactDOM = null }
 
     /** Locale namespace and the id shared by the sidebar entry and the main panel. */
     const NS = 'verilogFsm'
@@ -2136,6 +2138,7 @@ window.__ModuleLoader__.load({
         ? options.palette
         : DEFAULT_EDGE_PALETTE
       const legendItems = Array.isArray(options.legend) ? options.legend : []
+      const edgeStyles = options.edgeStyles === undefined || options.edgeStyles === null ? null : options.edgeStyles
 
       const labelForEdge = (values) => values
         .map((value) => (numberMap[value] === undefined ? value : String(numberMap[value])))
@@ -2209,7 +2212,19 @@ window.__ModuleLoader__.load({
       diagram.edges.forEach((edge, edgeIndex) => {
         const related = selectedRelated(edge.from, edge.to)
         const mode = modeForEdge(edge)
-        const edgeColor = palette[(edge.colorIndex === undefined ? edgeIndex : edge.colorIndex) % palette.length]
+        const customStyle = edgeStyles === null ? null : edgeStyles[transitionKey(edge.from, edge.to)]
+        const edgeColor = customStyle !== null && customStyle !== undefined && customStyle.color !== undefined
+          ? customStyle.color
+          : palette[(edge.colorIndex === undefined ? edgeIndex : edge.colorIndex) % palette.length]
+        const dash = customStyle !== null && customStyle !== undefined && customStyle.dash !== undefined
+          ? customStyle.dash
+          : ''
+        const strokeWidth = customStyle !== null && customStyle !== undefined && customStyle.width !== undefined
+          ? customStyle.width
+          : null
+        const lineStyle = 'stroke:' + edgeColor
+          + (dash === 'dashed' ? ';stroke-dasharray:7 5' : (dash === 'dotted' ? ';stroke-dasharray:1.5 4' : ''))
+          + (strokeWidth === null ? '' : ';stroke-width:' + strokeWidth)
         const displayText = edge.labels.length === 0
           ? ''
           : (mode === 'number' ? labelForEdge(edge.labels) : edge.labels.join(' / '))
@@ -2217,7 +2232,7 @@ window.__ModuleLoader__.load({
         lineParts.push('<g class="vfsm-edge' + (related ? ' is-related' : '')
           + '" data-edge="' + edgeIndex + '">')
         lineParts.push('<path class="vfsm-edge-hit" d="' + edge.path + '"/>')
-        lineParts.push('<path class="vfsm-edge-line" style="stroke:' + edgeColor + '" d="' + edge.path + '"/>')
+        lineParts.push('<path class="vfsm-edge-line" style="' + lineStyle + '" d="' + edge.path + '"/>')
         lineParts.push('<path class="vfsm-arrow" style="fill:' + edgeColor + '" d="' + edge.arrow
           + '"><title>' + escapeXml(edge.title) + '</title></path>')
         if (displayLines.length > 0) {
@@ -2290,6 +2305,23 @@ window.__ModuleLoader__.load({
       modeCode: 'Verilog code',
       modeTable: 'Transition table',
       openFile: 'Open file',
+      saveProject: 'Save project',
+      saved: 'Saved',
+      saveFailed: 'Save failed',
+      openInWindow: 'Open in window',
+      standaloneOpen: 'Opened in a separate window',
+      standaloneHint: 'Close that window to bring the diagram back here; edits are kept.',
+      bringBack: 'Bring it back',
+      popupBlocked: 'The browser blocked the popup window.',
+      edgeStyle: 'Edge style',
+      edgeColor: 'Color',
+      edgeAutoColor: 'Auto',
+      edgeDash: 'Line',
+      edgeSolid: 'Solid',
+      edgeDashed: 'Dashed',
+      edgeDotted: 'Dotted',
+      edgeWidth: 'Width',
+      edgeStyleClear: 'Clear style',
       sample: 'Load sample',
       source: 'Verilog source',
       untitled: 'Untitled',
@@ -2321,7 +2353,7 @@ window.__ModuleLoader__.load({
       download: 'Download SVG',
       table: 'State table',
       hideTable: 'Hide table',
-      selectHint: 'Click a state to highlight it; drag a box to move it; click an edge to switch its label; drag an edge to bend its route; drag an edge endpoint to move its connection point; drag the label itself to slide it along the edge.',
+      selectHint: 'Click a state to highlight it; drag a box to move it; click an edge to switch its label and edit its style; drag an edge to bend its route; drag an edge endpoint to move its connection point; drag the label itself to slide it along the edge.',
       warning: 'Warning',
       noCode: 'Paste Verilog code to see its state machine.',
       hintNoCase: 'Module {module} has state register {state}, but no case-based FSM was found (only case style is supported).',
@@ -2377,6 +2409,23 @@ window.__ModuleLoader__.load({
       modeCode: 'Verilog 代码',
       modeTable: '跳转表',
       openFile: '打开文件',
+      saveProject: '保存工程',
+      saved: '已保存',
+      saveFailed: '保存失败',
+      openInWindow: '独立窗口',
+      standaloneOpen: '已在独立窗口打开',
+      standaloneHint: '关闭独立窗口即可把图收回到这里，编辑内容会保留。',
+      bringBack: '收回',
+      popupBlocked: '浏览器拦截了独立窗口。',
+      edgeStyle: '连线样式',
+      edgeColor: '颜色',
+      edgeAutoColor: '自动',
+      edgeDash: '线型',
+      edgeSolid: '实线',
+      edgeDashed: '虚线',
+      edgeDotted: '点线',
+      edgeWidth: '线宽',
+      edgeStyleClear: '清除样式',
       sample: '载入示例',
       source: 'Verilog 源码',
       untitled: '未命名',
@@ -2408,7 +2457,7 @@ window.__ModuleLoader__.load({
       download: '下载 SVG',
       table: '状态表',
       hideTable: '收起状态表',
-      selectHint: '点击状态高亮；拖动状态框移动位置；点击连线切换编号/文字；拖动连线弯折走线；拖动线端点调整连接点；拖动标签可沿连线滑动。',
+      selectHint: '点击状态高亮；拖动状态框移动位置；点击连线切换编号/文字并打开样式面板；拖动连线弯折走线；拖动线端点调整连接点；拖动标签可沿连线滑动。',
       warning: '警告',
       noCode: '粘贴 Verilog 代码后即可看到状态机图。',
       hintNoCase: '模块 {module} 检测到状态寄存器 {state}，但没有找到 case 状态机（当前仅支持 case 写法）。',
@@ -2665,6 +2714,23 @@ html[data-platform='darwin'] .vfsm-page { padding-top: var(--dsh-frame-top-clear
 .vfsm-view:fullscreen { border-radius: 0; border: 0; background: var(--dsw-alias-bg-base); }
 .vfsm-view.is-fullscreen .vfsm-canvas,
 .vfsm-view:fullscreen .vfsm-canvas { min-height: 0; }
+.vfsm-edge-style {
+  display: flex; align-items: center; gap: 8px; flex-wrap: wrap; flex: none;
+  padding: 6px 14px; border-bottom: 1px solid var(--dsw-alias-border-l1);
+  background: var(--dsw-alias-bg-layer-1); font-size: 11px;
+}
+.vfsm-edge-style-title { font-weight: 600; color: var(--dsw-alias-label-primary); margin-right: 4px; }
+.vfsm-edge-style-label { color: var(--dsw-alias-label-secondary); }
+.vfsm-swatches { display: inline-flex; align-items: center; gap: 4px; }
+.vfsm-swatch {
+  width: 16px; height: 16px; padding: 0; border-radius: 50%;
+  border: 1px solid var(--dsw-alias-border-l2); cursor: pointer;
+}
+.vfsm-swatch.is-active { outline: 2px solid var(--dsw-alias-brand-primary); outline-offset: 1px; }
+.vfsm-swatch-custom { display: inline-flex; width: 22px; height: 22px; border-radius: 50%; overflow: hidden; border: 1px solid var(--dsw-alias-border-l2); cursor: pointer; }
+.vfsm-swatch-custom input { width: 32px; height: 32px; padding: 0; border: 0; background: transparent; cursor: pointer; }
+.vfsm-save-note { color: var(--dsw-alias-brand-primary); }
+.vfsm-standalone-away { position: relative; }
 .vfsm-canvas-all { cursor: default; background-image: none; overflow: auto; }
 .vfsm-all-grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(340px, 1fr)); gap: 12px; padding: 12px; }
 .vfsm-mini { display: flex; flex-direction: column; gap: 6px; min-width: 0; padding: 10px; border: 1px solid var(--dsw-alias-border-l1); border-radius: 10px; background: var(--dsw-alias-bg-layer-1); }
@@ -3157,6 +3223,58 @@ body[data-ds-dark-theme] .vfsm-page {
       return from + '\u0000' + to
     }
 
+    /** Project file: Verilog source with a readable JSON metadata comment. */
+    const PROJECT_FORMAT = 'dsh-verilog-fsm-project'
+    const PROJECT_VERSION = 1
+    const PROJECT_BEGIN = '// @vfsm-project-begin'
+    const PROJECT_END = '// @vfsm-project-end'
+
+    /** Serialize the editable project: Verilog plus diagram metadata comments. */
+    function serializeProjectFile(code, metadata) {
+      const body = String(code === undefined || code === null ? '' : code).replace(/\s+$/, '')
+      const json = JSON.stringify(metadata, null, 2).split('\n').map(line => '// ' + line).join('\n')
+      return body + '\n\n' + PROJECT_BEGIN + '\n' + json + '\n' + PROJECT_END + '\n'
+    }
+
+    /** Read a saved project file, stripping the metadata comment before parsing. */
+    function parseProjectFile(text) {
+      const source = String(text === undefined || text === null ? '' : text)
+      const beginMatch = /\/\/\s*@vfsm-project-begin[^\n]*\n/.exec(source)
+      if (beginMatch === null) return { code: source, metadata: null }
+      const head = source.slice(0, beginMatch.index)
+      const rest = source.slice(beginMatch.index + beginMatch[0].length)
+      const endMatch = /\/\/\s*@vfsm-project-end[^\n]*/.exec(rest)
+      if (endMatch === null) return { code: source, metadata: null }
+      const raw = rest.slice(0, endMatch.index)
+        .split(/\r?\n/)
+        .map(line => line.replace(/^\s*\/\/\s?/, ''))
+        .join('\n')
+        .trim()
+      let metadata = null
+      try { metadata = JSON.parse(raw) } catch (error) { metadata = null }
+      if (metadata === null || typeof metadata !== 'object' || metadata.format !== PROJECT_FORMAT) {
+        metadata = null
+      }
+      const tail = rest.slice(endMatch.index + endMatch[0].length).replace(/^\s+/, '')
+      const code = [head.replace(/\s+$/, ''), tail].filter(part => part !== '').join('\n\n')
+      return { code, metadata }
+    }
+
+    /** Per-edge custom style overrides, keyed by transitionKey. */
+    function edgeStyleMap(fsm, overrides) {
+      const styles = {}
+      for (const transition of fsm.transitions) {
+        const value = overrides[fsm.id + '\u0000' + transitionKey(transition.from, transition.to)]
+        if (value === undefined || value === null) continue
+        const entry = {}
+        if (typeof value.color === 'string' && value.color !== '') entry.color = value.color
+        if (value.dash === 'dashed' || value.dash === 'dotted') entry.dash = value.dash
+        if (typeof value.width === 'number' && value.width > 0) entry.width = value.width
+        if (Object.keys(entry).length > 0) styles[transitionKey(transition.from, transition.to)] = entry
+      }
+      return styles
+    }
+
     /** Per-edge label mode: a per-edge override wins over the global switch. */
     function edgeModeMap(fsm, numbering, overrides) {
       const modes = {}
@@ -3267,6 +3385,11 @@ body[data-ds-dark-theme] .vfsm-page {
       const [viewAll, setViewAll] = useState(sessionState.viewAll)
       const [numbering, setNumbering] = useState(sessionState.numbering)
       const [edgeModes, setEdgeModes] = useState(() => sessionState.edgeModes)
+      const [edgeStyles, setEdgeStyles] = useState(() => sessionState.edgeStyles)
+      const [selectedEdge, setSelectedEdge] = useState(null)
+      const [saveNote, setSaveNote] = useState('')
+      const [popupError, setPopupError] = useState('')
+      const [standaloneRoot, setStandaloneRoot] = useState(null)
       const [routeOffsets, setRouteOffsets] = useState(() => sessionState.routeOffsets)
       const [routeHistory, setRouteHistory] = useState(() => sessionState.routeHistory)
       const [nodeOffsets, setNodeOffsets] = useState(() => sessionState.nodeOffsets)
@@ -3279,6 +3402,9 @@ body[data-ds-dark-theme] .vfsm-page {
       const [showTable, setShowTable] = useState(sessionState.showTable)
       const [isFullscreen, setIsFullscreen] = useState(false)
       const fileInput = useRef(null)
+      const fileHandleRef = useRef(null)
+      const saveTimer = useRef(null)
+      const standaloneWin = useRef(null)
       const viewPane = useRef(null)
       const fitRef = useRef(null)
       const viewport = useRef(null)
@@ -3288,6 +3414,8 @@ body[data-ds-dark-theme] .vfsm-page {
 
       useEffect(() => () => {
         if (copyTimer.current !== null) window.clearTimeout(copyTimer.current)
+        if (saveTimer.current !== null) window.clearTimeout(saveTimer.current)
+        if (standaloneWin.current !== null && !standaloneWin.current.closed) standaloneWin.current.close()
       }, [])
 
       const generated = useMemo(
@@ -3332,6 +3460,10 @@ body[data-ds-dark-theme] .vfsm-page {
         () => (current === null ? {} : labelPlacementMap(current, labelPlacements)),
         [current, labelPlacements],
       )
+      const currentEdgeStyles = useMemo(
+        () => (current === null ? {} : edgeStyleMap(current, edgeStyles)),
+        [current, edgeStyles],
+      )
       const diagram = useMemo(() => (current === null ? null : layoutFsm(current, {
         labelModes: currentEdgeModes,
         numberMap: numberingInfo.numberMap,
@@ -3348,16 +3480,18 @@ body[data-ds-dark-theme] .vfsm-page {
           numbered: numbering,
           numberMap: numberingInfo.numberMap,
           edgeModes: currentEdgeModes,
+          edgeStyles: currentEdgeStyles,
           palette: CSS_EDGE_PALETTE,
           legend: currentLegend,
         })),
-        [diagram, selected, numbering, numberingInfo, currentEdgeModes, currentLegend, t],
+        [diagram, selected, numbering, numberingInfo, currentEdgeModes, currentEdgeStyles, currentLegend, t],
       )
       const allCards = useMemo(() => {
         if (!allView) return []
         return fsms.map((fsm) => {
           const info = buildConditionNumbering(fsm)
           const modes = edgeModeMap(fsm, numbering, edgeModes)
+          const styles = edgeStyleMap(fsm, edgeStyles)
           const offsets = routeOffsetMap(fsm, routeOffsets)
           const cardDiagram = layoutFsm(fsm, {
             labelModes: modes,
@@ -3377,12 +3511,13 @@ body[data-ds-dark-theme] .vfsm-page {
               numbered: numbering,
               numberMap: info.numberMap,
               edgeModes: modes,
+              edgeStyles: styles,
               palette: CSS_EDGE_PALETTE,
               legend: legendForEdgeModes(fsm, info, modes),
             }),
           }
         })
-      }, [allView, fsms, numbering, edgeModes, routeOffsets, nodeOffsets, connectionOffsets, labelPlacements, t])
+      }, [allView, fsms, numbering, edgeModes, edgeStyles, routeOffsets, nodeOffsets, connectionOffsets, labelPlacements, t])
 
       const fit = useCallback(() => {
         const element = viewport.current
@@ -3400,14 +3535,17 @@ body[data-ds-dark-theme] .vfsm-page {
       fitRef.current = fit
 
       useEffect(() => {
-        if (typeof document === 'undefined' || document.addEventListener === undefined) return undefined
+        const doc = viewPane.current !== null && viewPane.current.ownerDocument !== null
+          ? viewPane.current.ownerDocument
+          : (typeof document === 'undefined' ? null : document)
+        if (doc === null || doc.addEventListener === undefined) return undefined
         const onFullscreenChange = () => {
-          const active = document.fullscreenElement !== null && document.fullscreenElement !== undefined
+          const active = doc.fullscreenElement !== null && doc.fullscreenElement !== undefined
           setIsFullscreen(active)
         }
-        document.addEventListener('fullscreenchange', onFullscreenChange)
-        return () => document.removeEventListener('fullscreenchange', onFullscreenChange)
-      }, [])
+        doc.addEventListener('fullscreenchange', onFullscreenChange)
+        return () => doc.removeEventListener('fullscreenchange', onFullscreenChange)
+      }, [standaloneRoot])
 
       useEffect(() => {
         // Fullscreen changes the viewport size: refit once it has settled.
@@ -3417,18 +3555,27 @@ body[data-ds-dark-theme] .vfsm-page {
 
       useEffect(() => {
         if (!isFullscreen) return undefined
-        const previousOverflow = document.body.style.overflow
-        document.body.style.overflow = 'hidden'
+        const doc = viewPane.current !== null && viewPane.current.ownerDocument !== null
+          ? viewPane.current.ownerDocument
+          : document
+        const previousOverflow = doc.body.style.overflow
+        doc.body.style.overflow = 'hidden'
+        const view = doc.defaultView !== null && doc.defaultView !== undefined ? doc.defaultView : window
         const onKeyDown = (event) => {
-          const native = document.fullscreenElement !== null && document.fullscreenElement !== undefined
+          const native = doc.fullscreenElement !== null && doc.fullscreenElement !== undefined
           if (event.key === 'Escape' && !native) setIsFullscreen(false)
         }
-        window.addEventListener('keydown', onKeyDown)
+        view.addEventListener('keydown', onKeyDown)
         return () => {
-          window.removeEventListener('keydown', onKeyDown)
-          document.body.style.overflow = previousOverflow
+          view.removeEventListener('keydown', onKeyDown)
+          doc.body.style.overflow = previousOverflow
         }
-      }, [isFullscreen])
+      }, [isFullscreen, standaloneRoot])
+
+      useEffect(() => {
+        const timer = window.setTimeout(() => { if (fitRef.current !== null) fitRef.current() }, 120)
+        return () => window.clearTimeout(timer)
+      }, [standaloneRoot])
 
       useEffect(() => {
         // Refit only when the drawn graph itself changes shape. Toggling a
@@ -3486,17 +3633,105 @@ body[data-ds-dark-theme] .vfsm-page {
         changeCode('', '')
       }
 
+      const loadedObject = (value) => (value !== null && value !== undefined && typeof value === 'object' && !Array.isArray(value) ? value : {})
+
+      const applyLoadedProjectText = (text, name, handle) => {
+        const project = parseProjectFile(text)
+        const metadata = project.metadata === null ? {} : project.metadata
+        const tableData = metadata.table !== undefined && metadata.table !== null
+          && typeof metadata.table === 'object' && Array.isArray(metadata.table.rows)
+          ? metadata.table
+          : null
+        const nextMode = metadata.mode === 'table' && tableData !== null ? 'table' : 'code'
+        setMode(nextMode)
+        sessionState.mode = nextMode
+        setFsmIndex(0)
+        sessionState.fsmIndex = 0
+        setNumbering(false)
+        sessionState.numbering = false
+        setEdgeModes({})
+        sessionState.edgeModes = {}
+        setEdgeStyles({})
+        sessionState.edgeStyles = {}
+        setRouteOffsets({})
+        sessionState.routeOffsets = {}
+        setRouteHistory([])
+        sessionState.routeHistory = []
+        setNodeOffsets({})
+        sessionState.nodeOffsets = {}
+        setNodeHistory([])
+        sessionState.nodeHistory = []
+        setConnectionOffsets({})
+        sessionState.connectionOffsets = {}
+        setLabelPlacements({})
+        sessionState.labelPlacements = {}
+        setSelected(null)
+        setSelectedEdge(null)
+        setShowTable(false)
+        sessionState.showTable = false
+        if (metadata.numbering === true) {
+          setNumbering(true)
+          sessionState.numbering = true
+        }
+        const edgeModesValue = loadedObject(metadata.edgeModes)
+        setEdgeModes(edgeModesValue)
+        sessionState.edgeModes = edgeModesValue
+        const edgeStylesValue = loadedObject(metadata.edgeStyles)
+        setEdgeStyles(edgeStylesValue)
+        sessionState.edgeStyles = edgeStylesValue
+        const routeOffsetsValue = loadedObject(metadata.routeOffsets)
+        setRouteOffsets(routeOffsetsValue)
+        sessionState.routeOffsets = routeOffsetsValue
+        const nodeOffsetsValue = loadedObject(metadata.nodeOffsets)
+        setNodeOffsets(nodeOffsetsValue)
+        sessionState.nodeOffsets = nodeOffsetsValue
+        const connectionOffsetsValue = loadedObject(metadata.connectionOffsets)
+        setConnectionOffsets(connectionOffsetsValue)
+        sessionState.connectionOffsets = connectionOffsetsValue
+        const labelPlacementsValue = loadedObject(metadata.labelPlacements)
+        setLabelPlacements(labelPlacementsValue)
+        sessionState.labelPlacements = labelPlacementsValue
+        if (typeof metadata.showTable === 'boolean') {
+          setShowTable(metadata.showTable)
+          sessionState.showTable = metadata.showTable
+        }
+        if (typeof metadata.showVerilog === 'boolean') {
+          setShowVerilog(metadata.showVerilog)
+          sessionState.showVerilog = metadata.showVerilog
+        }
+        if (tableData !== null) {
+          setTable(tableData)
+          sessionState.table = tableData
+        }
+        setFileError('')
+        changeCode(project.code, name)
+        fileHandleRef.current = handle === undefined ? null : handle
+      }
+
+      const openProjectFile = async () => {
+        if (typeof window !== 'undefined' && typeof window.showOpenFilePicker === 'function') {
+          try {
+            const handles = await window.showOpenFilePicker({
+              multiple: false,
+              types: [{ description: 'Verilog / FSM project', accept: { 'text/plain': ['.v', '.sv', '.vh', '.txt'] } }],
+            })
+            const handle = handles[0]
+            const file = await handle.getFile()
+            applyLoadedProjectText(await file.text(), file.name, handle)
+            return
+          } catch (error) {
+            if (error !== null && error !== undefined && error.name === 'AbortError') return
+          }
+        }
+        if (fileInput.current !== null) fileInput.current.click()
+      }
+
       const onFilePicked = async (event) => {
         const files = event.target.files
         const file = files !== null && files !== undefined ? files[0] : null
         if (file === null || file === undefined) return
         try {
-          const text = await file.text()
-          switchMode('code')
-          setFsmIndex(0)
-          sessionState.fsmIndex = 0
-          setFileError('')
-          changeCode(text, file.name)
+          applyLoadedProjectText(await file.text(), file.name, null)
         } catch (error) {
           setFileError(t('fileReadFailed'))
         }
@@ -3509,12 +3744,7 @@ body[data-ds-dark-theme] .vfsm-page {
         const file = files !== null && files !== undefined ? files[0] : null
         if (file === null || file === undefined) return
         try {
-          const text = await file.text()
-          switchMode('code')
-          setFsmIndex(0)
-          sessionState.fsmIndex = 0
-          setFileError('')
-          changeCode(text, file.name)
+          applyLoadedProjectText(await file.text(), file.name, null)
         } catch (error) {
           setFileError(t('fileReadFailed'))
         }
@@ -3623,9 +3853,14 @@ body[data-ds-dark-theme] .vfsm-page {
         return { x: node.x + node.width / 2, y: node.y + node.height / 2 }
       }
 
+      const eventDocument = () => (viewport.current !== null && viewport.current.ownerDocument !== null && viewport.current.ownerDocument !== undefined
+        ? viewport.current.ownerDocument
+        : document)
+
       const edgeAtPoint = (clientX, clientY) => {
-        if (typeof document === 'undefined' || document.elementFromPoint === undefined) return null
-        const element = document.elementFromPoint(clientX, clientY)
+        const doc = eventDocument()
+        if (doc === undefined || doc === null || doc.elementFromPoint === undefined) return null
+        const element = doc.elementFromPoint(clientX, clientY)
         if (element === null || element === undefined || element.closest === undefined) return null
         if (element.closest('[data-state]') !== null && element.closest('[data-state]') !== undefined) return null
         const edgeTarget = element.closest('[data-edge]')
@@ -3638,8 +3873,9 @@ body[data-ds-dark-theme] .vfsm-page {
       const onPointerDown = (event) => {
         if (event.button !== 0) return
         let started = false
-        const element = typeof document !== 'undefined' && document.elementFromPoint !== undefined
-          ? document.elementFromPoint(event.clientX, event.clientY)
+        const activeDocument = eventDocument()
+        const element = activeDocument !== undefined && activeDocument !== null && activeDocument.elementFromPoint !== undefined
+          ? activeDocument.elementFromPoint(event.clientX, event.clientY)
           : null
         if (element !== null && element !== undefined && element.closest !== undefined && current !== null) {
           const stateTarget = element.closest('[data-state]')
@@ -3823,15 +4059,22 @@ body[data-ds-dark-theme] .vfsm-page {
           return
         }
         if (state.kind === 'label') {
-          if (!state.moved) toggleEdgeLabel(state.fsmId, state.from, state.to)
+          if (!state.moved) {
+            selectEdge(state.fsmId, state.from, state.to)
+            toggleEdgeLabel(state.fsmId, state.from, state.to)
+          }
           return
         }
         if (state.kind === 'attach') {
-          if (!state.moved) toggleEdgeLabel(state.fsmId, state.from, state.to)
+          if (!state.moved) {
+            selectEdge(state.fsmId, state.from, state.to)
+            toggleEdgeLabel(state.fsmId, state.from, state.to)
+          }
           return
         }
         if (state.kind === 'edge') {
           if (!state.moved) {
+            selectEdge(state.fsmId, state.from, state.to)
             toggleEdgeLabel(state.fsmId, state.from, state.to)
             return
           }
@@ -3855,9 +4098,11 @@ body[data-ds-dark-theme] .vfsm-page {
         if (state.moved) return
         // Pointer capture retargets the event to the canvas, so resolve the
         // glyph under the pointer explicitly before toggling the selection.
-        const element = document.elementFromPoint(event.clientX, event.clientY)
+        const activeDocument = eventDocument()
+        const element = activeDocument.elementFromPoint(event.clientX, event.clientY)
         if (element === null || element === undefined || element.closest === undefined) {
           setSelected(null)
+          setSelectedEdge(null)
           return
         }
         const stateTarget = element.closest('[data-state]')
@@ -3871,14 +4116,21 @@ body[data-ds-dark-theme] .vfsm-page {
           const edgeIndex = Number(edgeTarget.getAttribute('data-edge'))
           const edge = diagram.edges[edgeIndex]
           if (edge !== undefined) {
+            selectEdge(current.id, edge.from, edge.to)
             toggleEdgeLabel(current.id, edge.from, edge.to)
             return
           }
         }
         setSelected(null)
+        setSelectedEdge(null)
+      }
+
+      const selectEdge = (fsmId, from, to) => {
+        setSelectedEdge({ fsmId, from, to })
       }
 
       const selectState = (name) => {
+        setSelectedEdge(null)
         setSelected(previous => (previous === name ? null : name))
       }
 
@@ -3888,12 +4140,14 @@ body[data-ds-dark-theme] .vfsm-page {
         setFsmIndex(index)
         sessionState.fsmIndex = index
         setSelected(null)
+        setSelectedEdge(null)
       }
 
       const showAll = () => {
         setViewAll(true)
         sessionState.viewAll = true
         setSelected(null)
+        setSelectedEdge(null)
       }
 
       const toggleTable = () => {
@@ -3925,12 +4179,31 @@ body[data-ds-dark-theme] .vfsm-page {
         })
       }
 
+      const updateEdgeStyle = (patch) => {
+        if (current === null || selectedEdge === null) return
+        const key = selectedEdge.fsmId + '\u0000' + transitionKey(selectedEdge.from, selectedEdge.to)
+        setEdgeStyles((previous) => {
+          const next = { ...previous }
+          const entry = { ...(next[key] === undefined ? {} : next[key]) }
+          for (const field of Object.keys(patch)) {
+            const value = patch[field]
+            if (value === undefined || value === null || value === '') delete entry[field]
+            else entry[field] = value
+          }
+          if (Object.keys(entry).length === 0) delete next[key]
+          else next[key] = entry
+          sessionState.edgeStyles = next
+          return next
+        })
+      }
+
       const toggleFullscreen = async () => {
         const element = viewPane.current
         if (isFullscreen) {
-          const native = document.fullscreenElement !== null && document.fullscreenElement !== undefined
+          const doc = element !== null ? element.ownerDocument : document
+          const native = doc.fullscreenElement !== null && doc.fullscreenElement !== undefined
           if (native) {
-            try { await document.exitFullscreen() } catch (error) { /* ignore */ }
+            try { await doc.exitFullscreen() } catch (error) { /* ignore */ }
           }
           setIsFullscreen(false)
           return
@@ -3942,6 +4215,73 @@ body[data-ds-dark-theme] .vfsm-page {
           } catch (error) { /* fall back to an in-app overlay */ }
         }
         setIsFullscreen(true)
+      }
+
+      const openStandalone = () => {
+        if (standaloneWin.current !== null && !standaloneWin.current.closed) {
+          try { standaloneWin.current.focus() } catch (error) { /* ignore */ }
+          return
+        }
+        if (typeof window === 'undefined' || typeof window.open !== 'function') {
+          setPopupError(t('popupBlocked'))
+          return
+        }
+        if (ReactDOM === null || typeof ReactDOM.createPortal !== 'function') {
+          setPopupError(t('popupBlocked'))
+          return
+        }
+        const popup = window.open('', 'vfsm-standalone', 'width=1440,height=900,menubar=no,toolbar=no,location=no,status=no')
+        if (popup === null || popup === undefined) {
+          setPopupError(t('popupBlocked'))
+          return
+        }
+        try {
+          popup.document.open()
+          popup.document.write('<!doctype html><html><head><meta charset="utf-8"><title>'
+            + escapeXml(t('title')) + '</title><style>'
+            + 'html,body{margin:0;height:100%;overflow:hidden;background:var(--dsw-alias-bg-base,#fff);color:var(--dsw-alias-label-primary,#111)}'
+            + '#vfsm-standalone-root{height:100vh;width:100vw}</style></head><body>'
+            + '<div id="vfsm-standalone-root"></div></body></html>')
+          popup.document.close()
+        } catch (error) {
+          try { popup.close() } catch (closeError) { /* ignore */ }
+          setPopupError(t('popupBlocked'))
+          return
+        }
+        const sourceBody = document.body
+        const targetBody = popup.document.body
+        if (sourceBody !== null && targetBody !== null && targetBody !== undefined) {
+          const dark = sourceBody.getAttribute('data-ds-dark-theme')
+          if (dark !== null) targetBody.setAttribute('data-ds-dark-theme', dark)
+          const platform = document.documentElement.getAttribute('data-platform')
+          if (platform !== null) popup.document.documentElement.setAttribute('data-platform', platform)
+          const computed = window.getComputedStyle(sourceBody)
+          for (const token of ['--dsw-alias-bg-base', '--dsw-alias-bg-layer-1', '--dsw-alias-bg-layer-2',
+            '--dsw-alias-border-l1', '--dsw-alias-border-l2', '--dsw-alias-label-primary',
+            '--dsw-alias-label-secondary', '--dsw-alias-brand-primary']) {
+            const value = computed.getPropertyValue(token)
+            if (value !== '') targetBody.style.setProperty(token, value)
+          }
+        }
+        const root = popup.document.getElementById('vfsm-standalone-root')
+        standaloneWin.current = popup
+        popup.addEventListener('beforeunload', () => {
+          standaloneWin.current = null
+          setStandaloneRoot(null)
+        })
+        popup.addEventListener('resize', () => { if (fitRef.current !== null) fitRef.current() })
+        try { popup.focus() } catch (error) { /* ignore */ }
+        setPopupError('')
+        setStandaloneRoot(root)
+      }
+
+      const closeStandalone = () => {
+        const popup = standaloneWin.current
+        standaloneWin.current = null
+        if (popup !== null && !popup.closed) {
+          try { popup.close() } catch (error) { /* ignore */ }
+        }
+        setStandaloneRoot(null)
       }
 
       const resetRouteOffsets = () => {
@@ -4029,6 +4369,7 @@ body[data-ds-dark-theme] .vfsm-page {
           numbered: numbering,
           numberMap: info.numberMap,
           edgeModes: modes,
+          edgeStyles: edgeStyleMap(targetFsm, edgeStyles),
           palette: readEdgePalette(),
           legend: legendForEdgeModes(targetFsm, info, modes),
         })
@@ -4041,6 +4382,86 @@ body[data-ds-dark-theme] .vfsm-page {
         anchor.click()
         anchor.remove()
         window.setTimeout(() => URL.revokeObjectURL(url), 1200)
+      }
+
+      const buildProjectMetadata = () => ({
+        format: PROJECT_FORMAT,
+        version: PROJECT_VERSION,
+        fileName,
+        mode,
+        numbering,
+        edgeModes,
+        edgeStyles,
+        routeOffsets,
+        nodeOffsets,
+        connectionOffsets,
+        labelPlacements,
+        fsmIndex,
+        showTable,
+        showVerilog,
+        table,
+      })
+
+      const noteSaved = () => {
+        setSaveNote(t('saved'))
+        if (saveTimer.current !== null) window.clearTimeout(saveTimer.current)
+        saveTimer.current = window.setTimeout(() => setSaveNote(''), 1800)
+      }
+
+      const downloadTextFile = (text, name, mime) => {
+        const blob = new Blob([text], { type: mime })
+        const url = URL.createObjectURL(blob)
+        const anchor = document.createElement('a')
+        anchor.href = url
+        anchor.download = name
+        document.body.appendChild(anchor)
+        anchor.click()
+        anchor.remove()
+        window.setTimeout(() => URL.revokeObjectURL(url), 1200)
+      }
+
+      const writeFileHandle = async (handle, text) => {
+        if (typeof handle.queryPermission === 'function') {
+          let permission = await handle.queryPermission({ mode: 'readwrite' })
+          if (permission !== 'granted' && typeof handle.requestPermission === 'function') {
+            permission = await handle.requestPermission({ mode: 'readwrite' })
+          }
+          if (permission !== 'granted') throw new Error('permission denied')
+        }
+        const writable = await handle.createWritable()
+        await writable.write(text)
+        await writable.close()
+      }
+
+      const saveProject = async () => {
+        const source = mode === 'table' ? generatedCode : code
+        const text = serializeProjectFile(source, buildProjectMetadata())
+        const baseName = fileName !== '' ? fileName : (mode === 'table' ? (table.moduleName || 'fsm_generated') + '.v' : 'fsm-diagram.v')
+        const suggestedName = /\.(v|sv|vh)$/i.test(baseName) ? baseName : baseName.replace(/\.[^./\\]+$/, '') + '.v'
+        try {
+          if (fileHandleRef.current !== null) {
+            await writeFileHandle(fileHandleRef.current, text)
+            noteSaved()
+            return
+          }
+          if (typeof window !== 'undefined' && typeof window.showSaveFilePicker === 'function') {
+            try {
+              const handle = await window.showSaveFilePicker({ suggestedName })
+              await writeFileHandle(handle, text)
+              fileHandleRef.current = handle
+              noteSaved()
+              return
+            } catch (error) {
+              if (error !== null && error !== undefined && error.name === 'AbortError') return
+            }
+          }
+          downloadTextFile(text, suggestedName, 'text/plain;charset=utf-8')
+          noteSaved()
+        } catch (error) {
+          setSaveNote(t('saveFailed'))
+          if (saveTimer.current !== null) window.clearTimeout(saveTimer.current)
+          saveTimer.current = window.setTimeout(() => setSaveNote(''), 2400)
+        }
       }
 
       const warningText = (warning) => {
@@ -4284,6 +4705,12 @@ body[data-ds-dark-theme] .vfsm-page {
           }, t('resetRoutes')),
           h('button', {
             type: 'button',
+            className: 'vfsm-btn vfsm-btn-sm' + (standaloneRoot !== null ? ' is-on' : ''),
+            'aria-pressed': standaloneRoot !== null,
+            onClick: openStandalone,
+          }, t('openInWindow')),
+          h('button', {
+            type: 'button',
             className: 'vfsm-btn vfsm-btn-sm' + (isFullscreen ? ' is-on' : ''),
             'aria-pressed': isFullscreen,
             onClick: toggleFullscreen,
@@ -4356,17 +4783,78 @@ body[data-ds-dark-theme] .vfsm-page {
             h('tbody', null, tableRows)))
         : null
 
+      const styledEdgeIndex = selectedEdge !== null && current !== null && !allView
+        && selectedEdge.fsmId === current.id && diagram !== null
+        ? diagram.edges.findIndex(edge => edge.from === selectedEdge.from && edge.to === selectedEdge.to)
+        : -1
+      const styledEdgeKey = selectedEdge === null ? '' : selectedEdge.fsmId + '\u0000' + transitionKey(selectedEdge.from, selectedEdge.to)
+      const styledEdgeStyle = styledEdgeKey === '' ? {} : (edgeStyles[styledEdgeKey] === undefined ? {} : edgeStyles[styledEdgeKey])
+      const styledEdgePaletteIndex = styledEdgeIndex >= 0 ? (diagram.edges[styledEdgeIndex].colorIndex || 0) % LIGHT_EDGE_PALETTE.length : 0
+      const styledEdgeColorValue = styledEdgeStyle.color !== undefined
+        ? styledEdgeStyle.color
+        : LIGHT_EDGE_PALETTE[styledEdgePaletteIndex]
+      const edgeStylePanel = styledEdgeIndex >= 0
+        ? h('div', { className: 'vfsm-edge-style' },
+          h('span', { className: 'vfsm-edge-style-title' },
+            t('edgeStyle') + ': ' + selectedEdge.from + ' → ' + selectedEdge.to),
+          h('span', { className: 'vfsm-edge-style-label' }, t('edgeColor')),
+          h('span', { className: 'vfsm-swatches' },
+            LIGHT_EDGE_PALETTE.map((color, index) => h('button', {
+              key: color,
+              type: 'button',
+              className: 'vfsm-swatch' + (styledEdgeStyle.color === color ? ' is-active' : ''),
+              style: { background: color },
+              title: color,
+              'aria-label': color,
+              onClick: () => updateEdgeStyle({ color }),
+            })),
+            h('label', { className: 'vfsm-swatch-custom', title: styledEdgeColorValue },
+              h('input', {
+                type: 'color',
+                value: styledEdgeColorValue,
+                onChange: event => updateEdgeStyle({ color: event.target.value }),
+              })),
+            h('button', {
+              type: 'button',
+              className: 'vfsm-btn vfsm-btn-sm' + (styledEdgeStyle.color === undefined ? ' is-on' : ''),
+              onClick: () => updateEdgeStyle({ color: undefined }),
+            }, t('edgeAutoColor'))),
+          h('span', { className: 'vfsm-edge-style-label' }, t('edgeDash')),
+          h('span', { className: 'vfsm-seg' },
+            [['', t('edgeSolid')], ['dashed', t('edgeDashed')], ['dotted', t('edgeDotted')]].map(([value, label]) => h('button', {
+              key: value === '' ? 'solid' : value,
+              type: 'button',
+              className: 'vfsm-seg-btn' + ((styledEdgeStyle.dash || '') === value ? ' is-active' : ''),
+              onClick: () => updateEdgeStyle({ dash: value === '' ? undefined : value }),
+            }, label))),
+          h('span', { className: 'vfsm-edge-style-label' }, t('edgeWidth')),
+          h('span', { className: 'vfsm-seg' },
+            [1.3, 2, 3].map(value => h('button', {
+              key: value,
+              type: 'button',
+              className: 'vfsm-seg-btn' + ((styledEdgeStyle.width === undefined ? 1.3 : styledEdgeStyle.width) === value ? ' is-active' : ''),
+              onClick: () => updateEdgeStyle({ width: value === 1.3 ? undefined : value }),
+            }, value === 1.3 ? '1' : String(value)))),
+          h('button', {
+            type: 'button',
+            className: 'vfsm-btn vfsm-btn-sm',
+            disabled: Object.keys(styledEdgeStyle).length === 0,
+            onClick: () => updateEdgeStyle({ color: undefined, dash: undefined, width: undefined }),
+          }, t('edgeStyleClear')))
+        : null
+
       const viewBody = h('div', {
         className: 'vfsm-pane vfsm-view' + (isFullscreen ? ' is-fullscreen' : ''),
         ref: viewPane,
       },
         viewHead,
         metaBar,
+        edgeStylePanel,
         allView ? allViewBody : singleViewBody,
         warningBar,
         stateTableView)
 
-      return h('div', { className: 'vfsm-page' },
+      const pageElement = h('div', { className: 'vfsm-page' },
         h('style', null, PAGE_CSS),
         h('header', { className: 'vfsm-header' },
           h('div', { className: 'vfsm-brand' },
@@ -4389,12 +4877,15 @@ body[data-ds-dark-theme] .vfsm-page {
             h('button', {
               type: 'button',
               className: 'vfsm-btn',
-              onClick: () => { if (fileInput.current !== null) fileInput.current.click() },
+              onClick: openProjectFile,
             }, t('openFile')),
             h('input', {
               ref: fileInput, type: 'file', accept: '.v,.sv,.vh,.txt', style: { display: 'none' },
               onChange: onFilePicked,
             }),
+            h('button', { type: 'button', className: 'vfsm-btn', onClick: saveProject, title: t('saveProject') }, t('saveProject')),
+            saveNote === '' ? null : h('span', { className: 'vfsm-hint-inline vfsm-save-note' }, saveNote),
+            popupError === '' ? null : h('span', { className: 'vfsm-hint-inline vfsm-save-note' }, popupError),
             h('button', { type: 'button', className: 'vfsm-btn', onClick: loadSample }, t('sample')))),
         h('div', { className: 'vfsm-main' },
           h('section', { className: 'vfsm-pane vfsm-source' },
@@ -4410,6 +4901,18 @@ body[data-ds-dark-theme] .vfsm-page {
                 ? h('button', { type: 'button', className: 'vfsm-btn vfsm-btn-sm', onClick: clearSource }, t('clear'))
                 : null)),
           viewBody))
+
+      if (standaloneRoot !== null && ReactDOM !== null && typeof ReactDOM.createPortal === 'function') {
+        return h(React.Fragment, null,
+          h('div', { className: 'vfsm-page vfsm-standalone-away' },
+            h('style', null, PAGE_CSS),
+            h('div', { className: 'vfsm-empty' },
+              h('div', { className: 'vfsm-empty-title' }, t('standaloneOpen')),
+              h('p', { className: 'vfsm-hint' }, t('standaloneHint')),
+              h('button', { type: 'button', className: 'vfsm-btn', onClick: closeStandalone }, t('bringBack')))),
+          ReactDOM.createPortal(pageElement, standaloneRoot))
+      }
+      return pageElement
     }
 
     /** Values persisted while the panel is unmounted by panel navigation. */
@@ -4422,6 +4925,7 @@ body[data-ds-dark-theme] .vfsm-page {
       viewAll: false,
       numbering: false,
       edgeModes: {},
+      edgeStyles: {},
       routeOffsets: {},
       routeHistory: [],
       nodeOffsets: {},
@@ -4570,6 +5074,8 @@ body[data-ds-dark-theme] .vfsm-page {
         buildConditionNumbering,
         generateVerilogFromTable,
         parseTransitionTableText,
+        serializeProjectFile,
+        parseProjectFile,
         sanitizeIdentifier,
         createDefaultTable,
         sessionState,
