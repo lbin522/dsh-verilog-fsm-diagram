@@ -82,12 +82,13 @@ const setTextarea = (element, value) => {
 }
 const svgMarkup = () => (q('.vfsm-canvas-inner') === null ? '' : q('.vfsm-canvas-inner').innerHTML)
 const allSvgMarkup = () => qa('.vfsm-mini-canvas').map((element) => element.innerHTML).join('\n')
-const pointer = (type, element, coords) => act(() => {
+const pointer = (type, element, coords, modifiers) => act(() => {
   element.dispatchEvent(new win.PointerEvent(type, {
     bubbles: true, cancelable: true,
     clientX: coords === undefined ? 10 : coords.x,
     clientY: coords === undefined ? 10 : coords.y,
     pointerId: 1, button: 0,
+    shiftKey: modifiers !== undefined && modifiers.shiftKey === true,
   }))
 })
 
@@ -381,6 +382,25 @@ click(byText('.vfsm-edge-style .vfsm-seg-btn', 'edgeDashed'))
 assert.ok(styledLineStyle().includes('stroke-dasharray:7 5'), 'dashed style missing: ' + styledLineStyle())
 click(byText('.vfsm-edge-style .vfsm-seg-btn', '2'))
 assert.ok(styledLineStyle().includes('stroke-width:2'), 'line width missing: ' + styledLineStyle())
+// Edge shapes: curve / straight / rounded, demonstrated on the self-loop.
+const selfLoopEdge = () => qa('.vfsm-edge').find((edge) => {
+  const title = edge.querySelector('title')
+  return title !== null && title.textContent.startsWith('START → START')
+})
+hit = selfLoopEdge()
+pointer('pointerdown', q('.vfsm-canvas'), { x: 10, y: 10 })
+pointer('pointerup', q('.vfsm-canvas'), { x: 10, y: 10 })
+const selfPath = () => selfLoopEdge().querySelector('.vfsm-edge-line').getAttribute('d')
+const curvePath = selfPath()
+assert.ok(curvePath.includes(' Q'), 'default self-loop should be a curve: ' + curvePath)
+click(byText('.vfsm-edge-style .vfsm-seg-btn', 'edgeShapeStraight'))
+assert.ok(!selfPath().includes('Q') && selfPath().includes('L'), 'straight shape not applied: ' + selfPath())
+click(byText('.vfsm-edge-style .vfsm-seg-btn', 'edgeShapeRounded'))
+assert.ok(selfPath().includes('Q') && selfPath().includes('L'), 'rounded shape not applied: ' + selfPath())
+click(byText('.vfsm-edge-style .vfsm-seg-btn', 'edgeShapeCurve'))
+assert.ok(selfPath().includes(' Q') && !selfPath().includes('L'), 'curve shape not applied: ' + selfPath())
+assert.equal(selfPath(), curvePath)
+click(byText('.vfsm-edge-style .vfsm-btn', 'edgeStyleClear'))
 console.log('edge style panel: OK')
 
 // ---------------------------------------------------------------------------
@@ -505,6 +525,34 @@ assert.ok(mergedCode.includes('module fsm_a') && mergedCode.includes('module fsm
   'editing the table dropped another module from the file')
 assert.ok(mergedCode.includes('DONE_TARGET'), 'table edit missing from the merged design')
 console.log('code/table sync: OK')
+
+// ---------------------------------------------------------------------------
+// Holding Shift locks a dragged box or edge to the dominant X/Y axis
+// ---------------------------------------------------------------------------
+click(byText('.vfsm-seg-btn', 'modeCode'))
+setTextarea(q('.vfsm-code'), SAMPLE)
+click(toolbarButton('resetRoutes'))
+hit = nodeGroup('IDLE')
+pointer('pointerdown', q('.vfsm-canvas'), { x: 40, y: 40 })
+pointer('pointermove', q('.vfsm-canvas'), { x: 100, y: 60 }, { shiftKey: true })
+pointer('pointerup', q('.vfsm-canvas'), { x: 100, y: 60 })
+const shiftNodeEntry = Object.entries(internals.sessionState.nodeOffsets)
+  .find(([key]) => key.endsWith('\u0000IDLE'))
+assert.ok(shiftNodeEntry !== undefined, 'shift node drag was not recorded')
+assert.ok(shiftNodeEntry[1].y === 0 && shiftNodeEntry[1].x > 0,
+  'shift node drag should lock to X: ' + JSON.stringify(shiftNodeEntry[1]))
+click(toolbarButton('undoNode'))
+hit = findStartEdge()
+pointer('pointerdown', q('.vfsm-canvas'), { x: 10, y: 10 })
+pointer('pointermove', q('.vfsm-canvas'), { x: 90, y: 30 }, { shiftKey: true })
+pointer('pointerup', q('.vfsm-canvas'), { x: 90, y: 30 })
+const shiftEdgeEntry = Object.entries(internals.sessionState.routeOffsets)
+  .find(([key]) => key.endsWith('IDLE\u0000START'))
+assert.ok(shiftEdgeEntry !== undefined, 'shift edge drag was not recorded')
+assert.ok(shiftEdgeEntry[1].y === 0 && shiftEdgeEntry[1].x > 0,
+  'shift edge drag should lock to X: ' + JSON.stringify(shiftEdgeEntry[1]))
+click(toolbarButton('undoRoute'))
+console.log('shift axis lock: OK')
 
 // ---------------------------------------------------------------------------
 // Fullscreen toggle keeps the diagram usable and Escape exits the overlay

@@ -744,9 +744,15 @@ window.__ModuleLoader__.load({
     /** Join accumulated branch conditions into one label. */
     function conditionsToText(conditions) {
       const parts = []
+      const seen = new Set()
       for (const condition of conditions) {
         const text = condition.negated ? negateCondition(condition.text) : condition.text
-        if (text !== '') parts.push(text)
+        // `if (!x) ... else if (x) ...` negates the previous condition and
+        // then adds x again; keep the conjunction idempotent instead of
+        // producing `x && x`.
+        if (text === '' || seen.has(text)) continue
+        seen.add(text)
+        parts.push(text)
       }
       if (parts.length <= 1) return parts.length === 0 ? '' : parts[0]
       // Keep the original precedence readable now that the parts are ANDed.
@@ -1396,6 +1402,16 @@ window.__ModuleLoader__.load({
       return path
     }
 
+    /** Plain straight polyline between consecutive points. */
+    function straightPolylinePath(points) {
+      if (points.length < 2) return ''
+      let path = 'M' + points[0].x.toFixed(1) + ',' + points[0].y.toFixed(1)
+      for (let index = 1; index < points.length; index += 1) {
+        path += ' L' + points[index].x.toFixed(1) + ',' + points[index].y.toFixed(1)
+      }
+      return path
+    }
+
     /** True when two axis-aligned rectangles overlap (with a margin). */
     function rectanglesOverlap(left, right, margin) {
       const gap = margin === undefined ? 0 : margin
@@ -1433,6 +1449,9 @@ window.__ModuleLoader__.load({
       const labelPlacements = options === undefined || options === null || options.labelPlacements === undefined
         ? {}
         : options.labelPlacements
+      const edgeShapes = options === undefined || options === null || options.edgeShapes === undefined
+        ? {}
+        : options.edgeShapes
       const names = fsm.states.map(state => state.name)
       if (names.length === 0) {
         return { width: 240, height: 120, nodes: [], edges: [], resetNode: null }
@@ -2024,11 +2043,17 @@ window.__ModuleLoader__.load({
       const outputEdges = annotated.map(item => {
         const points = item.points.map(point => ({ x: point.x + shiftX, y: point.y + shiftY }))
         let path
-        if (item.kind === 'forward') path = smoothPolylinePath(points)
-        else if (item.kind === 'back' || item.kind === 'long') path = roundedPolylinePath(points, 22)
-        else path = 'M' + points[0].x.toFixed(1) + ',' + points[0].y.toFixed(1)
-          + ' Q' + points[1].x.toFixed(1) + ',' + points[1].y.toFixed(1)
-          + ' ' + points[2].x.toFixed(1) + ',' + points[2].y.toFixed(1)
+        const shape = edgeShapes[transitionKey(item.edge.from, item.edge.to)]
+        const selfCurve = item.kind === 'self' && points.length >= 3
+          ? 'M' + points[0].x.toFixed(1) + ',' + points[0].y.toFixed(1)
+            + ' Q' + points[1].x.toFixed(1) + ',' + points[1].y.toFixed(1)
+            + ' ' + points[2].x.toFixed(1) + ',' + points[2].y.toFixed(1)
+          : ''
+        const defaultShape = item.kind === 'forward' ? 'curve' : (item.kind === 'self' ? 'curve' : 'rounded')
+        const resolvedShape = shape === 'curve' || shape === 'straight' || shape === 'rounded' ? shape : defaultShape
+        if (resolvedShape === 'straight') path = straightPolylinePath(points)
+        else if (resolvedShape === 'rounded') path = roundedPolylinePath(points, 22)
+        else path = item.kind === 'self' ? selfCurve : smoothPolylinePath(points)
         const tip = points[points.length - 1]
         return {
           from: item.edge.from,
@@ -2322,6 +2347,11 @@ window.__ModuleLoader__.load({
       edgeDashed: 'Dashed',
       edgeDotted: 'Dotted',
       edgeWidth: 'Width',
+      edgeShape: 'Shape',
+      edgeShapeAuto: 'Auto',
+      edgeShapeCurve: 'Curve',
+      edgeShapeStraight: 'Straight',
+      edgeShapeRounded: 'Rounded',
       edgeStyleClear: 'Clear style',
       sample: 'Load sample',
       source: 'Verilog source',
@@ -2428,6 +2458,11 @@ window.__ModuleLoader__.load({
       edgeDashed: '虚线',
       edgeDotted: '点线',
       edgeWidth: '线宽',
+      edgeShape: '形状',
+      edgeShapeAuto: '自动',
+      edgeShapeCurve: '曲线',
+      edgeShapeStraight: '直线',
+      edgeShapeRounded: '圆角直线',
       edgeStyleClear: '清除样式',
       sample: '载入示例',
       source: 'Verilog 源码',
@@ -3299,6 +3334,7 @@ body[data-ds-dark-theme] .vfsm-page {
         if (typeof value.color === 'string' && value.color !== '') entry.color = value.color
         if (value.dash === 'dashed' || value.dash === 'dotted') entry.dash = value.dash
         if (typeof value.width === 'number' && value.width > 0) entry.width = value.width
+        if (value.shape === 'curve' || value.shape === 'straight' || value.shape === 'rounded') entry.shape = value.shape
         if (Object.keys(entry).length > 0) styles[transitionKey(transition.from, transition.to)] = entry
       }
       return styles
@@ -3399,14 +3435,16 @@ body[data-ds-dark-theme] .vfsm-page {
       const text = (raw || '').trim()
       if (text === '') return ''
       const parts = text.split(' && ').map(part => part.trim()).filter(part => part !== '')
-      const remaining = parts.filter((part) => {
+      const remaining = []
+      for (const part of parts) {
+        let drop = false
         for (const previous of inherited) {
           if (previous === '') continue
-          if (part === previous || part === '!' + previous || part === '!(' + previous + ')') return false
-          if (part === '!' + previous.replace(/^\((.*)\)$/, '$1')) return false
+          if (part === previous || part === '!' + previous || part === '!(' + previous + ')') { drop = true; break }
+          if (part === '!' + previous.replace(/^\((.*)\)$/, '$1')) { drop = true; break }
         }
-        return true
-      })
+        if (!drop && remaining.indexOf(part) < 0) remaining.push(part)
+      }
       return remaining.join(' && ')
     }
 
@@ -3580,6 +3618,13 @@ body[data-ds-dark-theme] .vfsm-page {
         () => (current === null ? {} : edgeStyleMap(current, edgeStyles)),
         [current, edgeStyles],
       )
+      const currentEdgeShapes = useMemo(() => {
+        const shapes = {}
+        for (const [key, style] of Object.entries(currentEdgeStyles)) {
+          if (style.shape !== undefined) shapes[key] = style.shape
+        }
+        return shapes
+      }, [currentEdgeStyles])
       const diagram = useMemo(() => (current === null ? null : layoutFsm(current, {
         labelModes: currentEdgeModes,
         numberMap: numberingInfo.numberMap,
@@ -3587,7 +3632,8 @@ body[data-ds-dark-theme] .vfsm-page {
         nodeOffsets: currentNodeOffsets,
         connectionOffsets: currentConnections,
         labelPlacements: currentLabelPlacements,
-      })), [current, currentEdgeModes, numberingInfo, currentRouteOffsets, currentNodeOffsets, currentConnections, currentLabelPlacements])
+        edgeShapes: currentEdgeShapes,
+      })), [current, currentEdgeModes, numberingInfo, currentRouteOffsets, currentNodeOffsets, currentConnections, currentLabelPlacements, currentEdgeShapes])
       const svg = useMemo(
         () => (diagram === null ? '' : svgDocument(diagram, {
           colors: CSS_COLORS,
@@ -3608,6 +3654,10 @@ body[data-ds-dark-theme] .vfsm-page {
           const info = buildConditionNumbering(fsm)
           const modes = edgeModeMap(fsm, numbering, edgeModes)
           const styles = edgeStyleMap(fsm, edgeStyles)
+          const shapes = {}
+          for (const [key, style] of Object.entries(styles)) {
+            if (style.shape !== undefined) shapes[key] = style.shape
+          }
           const offsets = routeOffsetMap(fsm, routeOffsets)
           const cardDiagram = layoutFsm(fsm, {
             labelModes: modes,
@@ -3616,6 +3666,7 @@ body[data-ds-dark-theme] .vfsm-page {
             nodeOffsets: nodeOffsetMap(fsm, nodeOffsets),
             connectionOffsets: connectionOffsetMap(fsm, connectionOffsets),
             labelPlacements: labelPlacementMap(fsm, labelPlacements),
+            edgeShapes: shapes,
           })
           return {
             fsm,
@@ -4146,9 +4197,16 @@ body[data-ds-dark-theme] .vfsm-page {
         const dx = event.clientX - state.x
         const dy = event.clientY - state.y
         if (Math.abs(dx) + Math.abs(dy) > 3) state.moved = true
+        const axisLocked = event.shiftKey === true
+        let moveX = dx / zoom
+        let moveY = dy / zoom
+        if (axisLocked) {
+          if (Math.abs(dx) >= Math.abs(dy)) moveY = 0
+          else moveX = 0
+        }
         if (state.kind === 'node') {
           if (!state.moved) return
-          const offset = { x: state.baseX + dx / zoom, y: state.baseY + dy / zoom }
+          const offset = { x: state.baseX + moveX, y: state.baseY + moveY }
           state.next = offset
           const next = { ...nodeOffsets, [nodeKeyFor(state.fsmId, state.name)]: offset }
           setNodeOffsets(next)
@@ -4177,7 +4235,8 @@ body[data-ds-dark-theme] .vfsm-page {
           const point = graphPoint(event.clientX, event.clientY)
           const center = nodeCenter(state.side === 'from' ? state.from : state.to)
           if (point === null || center === null) return
-          const angle = Math.atan2(point.y - center.y, point.x - center.x)
+          let angle = Math.atan2(point.y - center.y, point.x - center.x)
+          if (axisLocked) angle = Math.round(angle / (Math.PI / 2)) * (Math.PI / 2)
           const key = routeKeyFor(state.fsmId, state.from, state.to)
           const existing = connectionOffsets[key] === undefined ? {} : connectionOffsets[key]
           const nextEntry = { ...existing }
@@ -4191,7 +4250,7 @@ body[data-ds-dark-theme] .vfsm-page {
         if (state.kind === 'edge') {
           if (!state.moved) return
           const key = routeKeyFor(state.fsmId, state.from, state.to)
-          const offset = { x: state.baseX + dx / zoom, y: state.baseY + dy / zoom }
+          const offset = { x: state.baseX + moveX, y: state.baseY + moveY }
           state.next = offset
           const next = { ...routeOffsets, [key]: offset }
           setRouteOffsets(next)
@@ -5053,6 +5112,14 @@ body[data-ds-dark-theme] .vfsm-page {
               className: 'vfsm-seg-btn' + ((styledEdgeStyle.width === undefined ? 1.3 : styledEdgeStyle.width) === value ? ' is-active' : ''),
               onClick: () => updateEdgeStyle({ width: value === 1.3 ? undefined : value }),
             }, value === 1.3 ? '1' : String(value)))),
+          h('span', { className: 'vfsm-edge-style-label' }, t('edgeShape')),
+          h('span', { className: 'vfsm-seg' },
+            [['', t('edgeShapeAuto')], ['curve', t('edgeShapeCurve')], ['straight', t('edgeShapeStraight')], ['rounded', t('edgeShapeRounded')]].map(([value, label]) => h('button', {
+              key: value === '' ? 'auto' : value,
+              type: 'button',
+              className: 'vfsm-seg-btn' + ((styledEdgeStyle.shape || '') === value ? ' is-active' : ''),
+              onClick: () => updateEdgeStyle({ shape: value === '' ? undefined : value }),
+            }, label))),
           h('button', {
             type: 'button',
             className: 'vfsm-btn vfsm-btn-sm',

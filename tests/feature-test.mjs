@@ -329,6 +329,44 @@ assert.equal(regeneratedFsm.id, sampleFsm.id, 'table round trip must keep the FS
 assert.equal(JSON.stringify(tableFromFsm(regeneratedFsm).rows), JSON.stringify(derivedTable.rows),
   'table -> Verilog -> table must be stable')
 console.log('fsm/table conversion: OK')
+// Repeated negated condition in an if/else chain must not become `x && x`.
+const restartCode = `module restart_fsm(input clk, input rst_n, input restart, output reg [1:0] state);
+localparam IDLE = 2'd0, RUN = 2'd1, STOP = 2'd2;
+reg [1:0] next_state;
+always @(posedge clk or negedge rst_n) begin
+  if (!rst_n) state <= IDLE; else state <= next_state;
+end
+always @(*) begin
+  next_state = state;
+  case (state)
+    IDLE: next_state = RUN;
+    RUN: next_state = STOP;
+    STOP: if (!restart) next_state = IDLE; else if (restart) next_state = RUN;
+    default: next_state = IDLE;
+  endcase
+end
+endmodule`
+const restartFsm = parseVerilog(restartCode).fsms[0]
+const restartLabels = restartFsm.transitions.flatMap(t => Array.from(t.labels))
+assert.ok(restartLabels.includes('restart'), 'restart label missing')
+assert.ok(restartLabels.includes('!restart'), '!restart label missing')
+assert.ok(restartLabels.every(label => !label.includes('restart && restart')),
+  'duplicate condition leaked into label: ' + JSON.stringify(restartLabels))
+const restartTable = tableFromFsm(restartFsm)
+assert.ok(restartTable.rows.every(row => !row.cond.includes('restart && restart')))
+console.log('condition dedupe: OK')
+
+// Per-edge shape: straight / rounded / curve.
+const shapeKey = 'START\u0000START'
+const shapeFsm = parseVerilog(syncSampleCode).fsms[0]
+const straightDiagram = layoutFsm(shapeFsm, { edgeShapes: { [shapeKey]: 'straight' } })
+const roundedDiagram = layoutFsm(shapeFsm, { edgeShapes: { [shapeKey]: 'rounded' } })
+const selfFrom = (diagram) => Array.from(diagram.edges).find(edge => edge.from === 'START' && edge.to === 'START')
+assert.ok(selfFrom(straightDiagram).path.includes(' L') && !selfFrom(straightDiagram).path.includes('Q'),
+  'straight shape must not use curve commands: ' + selfFrom(straightDiagram).path)
+assert.ok(selfFrom(roundedDiagram).path.includes('Q') && selfFrom(roundedDiagram).path.includes('L'),
+  'rounded shape must have rounded corners: ' + selfFrom(roundedDiagram).path)
+console.log('edge shapes: OK')
 console.log('edge colours: OK')
 console.log('ALL FEATURE TESTS PASSED (incl. edge colours)')
 
