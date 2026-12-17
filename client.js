@@ -1352,6 +1352,73 @@ window.__ModuleLoader__.load({
       return sorted.length % 2 === 0 ? (sorted[middle - 1] + sorted[middle]) / 2 : sorted[middle]
     }
 
+    /** Sample a quadratic Bezier curve (self-loop) into a polyline. */
+    function sampleQuadraticPoints(start, control, end, steps) {
+      const points = []
+      const total = Math.max(2, steps)
+      for (let step = 0; step <= total; step += 1) {
+        const ratio = step / total
+        const inverse = 1 - ratio
+        points.push({
+          x: inverse * inverse * start.x + 2 * inverse * ratio * control.x + ratio * ratio * end.x,
+          y: inverse * inverse * start.y + 2 * inverse * ratio * control.y + ratio * ratio * end.y,
+        })
+      }
+      return points
+    }
+
+    /** Sample the Catmull-Rom smoothing used for curved edges. */
+    function sampleSmoothPoints(points, steps) {
+      if (points.length < 2) return points
+      if (points.length === 2) return points
+      const total = Math.max(2, steps)
+      const samples = []
+      for (let index = 0; index < points.length - 1; index += 1) {
+        const before = points[index - 1] === undefined ? points[index] : points[index - 1]
+        const current = points[index]
+        const next = points[index + 1]
+        const after = points[index + 2] === undefined ? next : points[index + 2]
+        const control1 = { x: current.x + (next.x - before.x) / 6, y: current.y + (next.y - before.y) / 6 }
+        const control2 = { x: next.x - (after.x - current.x) / 6, y: next.y - (after.y - current.y) / 6 }
+        for (let step = index === 0 ? 0 : 1; step <= total; step += 1) {
+          const ratio = step / total
+          const inverse = 1 - ratio
+          samples.push({
+            x: inverse * inverse * inverse * current.x + 3 * inverse * inverse * ratio * control1.x
+              + 3 * inverse * ratio * ratio * control2.x + ratio * ratio * ratio * next.x,
+            y: inverse * inverse * inverse * current.y + 3 * inverse * inverse * ratio * control1.y
+              + 3 * inverse * ratio * ratio * control2.y + ratio * ratio * ratio * next.y,
+          })
+        }
+      }
+      return samples
+    }
+
+    /** True when segment a-b intersects a rectangle expanded by padding. */
+    function segmentsIntersectRect(a, b, rect, padding) {
+      const left = rect.x - padding
+      const right = rect.x + rect.width + padding
+      const top = rect.y - padding
+      const bottom = rect.y + rect.height + padding
+      const dx = b.x - a.x
+      const dy = b.y - a.y
+      let t0 = 0
+      let t1 = 1
+      const clip = (p, q) => {
+        if (p === 0) return q >= 0
+        const ratio = q / p
+        if (p < 0) {
+          if (ratio > t1) return false
+          if (ratio > t0) t0 = ratio
+        } else {
+          if (ratio < t0) return false
+          if (ratio < t1) t1 = ratio
+        }
+        return true
+      }
+      return clip(-dx, a.x - left) && clip(dx, right - a.x) && clip(-dy, a.y - top) && clip(dy, bottom - a.y)
+    }
+
     /** Smooth the polyline through `points` with a Catmull-Rom spline. */
     function smoothPolylinePath(points) {
       if (points.length < 2) return ''
@@ -1545,24 +1612,10 @@ window.__ModuleLoader__.load({
         nodes.set(name, node)
         layers[node.rank].push(node)
       })
+      // Forward edges that skip one or more ranks are routed around the
+      // outside (like back edges) instead of through intermediate node rows,
+      // so no edge ever cuts through a state box.
       const dummyChains = new Map()
-      edges.forEach((edge, edgeIndex) => {
-        if (backEdges.has(edgeIndex)) return
-        const delta = rank.get(edge.to) - rank.get(edge.from)
-        if (delta <= 1 || delta > 4) return
-        const chain = []
-        for (let layerIndex = rank.get(edge.from) + 1; layerIndex < rank.get(edge.to); layerIndex += 1) {
-          const id = '__d' + edgeIndex + '_' + layerIndex
-          const dummy = {
-            id, kind: 'dummy', name: '', displayName: '', encoding: '',
-            width: 2, height: 2, halfWidth: 1, rank: layerIndex, order: layers[layerIndex].length, cx: 0, cy: 0,
-          }
-          nodes.set(id, dummy)
-          layers[layerIndex].push(dummy)
-          chain.push(id)
-        }
-        dummyChains.set(edgeIndex, chain)
-      })
 
       // --- ordering: barycenter sweeps over chain segments -----------------
       const chainSegments = []
@@ -1683,6 +1736,7 @@ window.__ModuleLoader__.load({
       const annotated = []
       const GRID = 140
       const occupancy = new Map()
+      const segmentGrid = new Map()
       const cellsFor = (rect) => {
         const keys = []
         const left = Math.floor(rect.x / GRID)
@@ -1700,7 +1754,20 @@ window.__ModuleLoader__.load({
           occupancy.get(key).push(rect)
         }
       }
-      const collisionCount = (rect) => {
+      const insertSegment = (segment) => {
+        const box = {
+          x: Math.min(segment.a.x, segment.b.x) - 8,
+          y: Math.min(segment.a.y, segment.b.y) - 8,
+          width: Math.abs(segment.b.x - segment.a.x) + 16,
+          height: Math.abs(segment.b.y - segment.a.y) + 16,
+        }
+        for (const key of cellsFor(box)) {
+          if (!segmentGrid.has(key)) segmentGrid.set(key, [])
+          segmentGrid.get(key).push(segment)
+        }
+      }
+
+      const collisionCount = (rect, owner) => {
         let count = 0
         const seen = new Set()
         for (const key of cellsFor(rect)) {
@@ -1711,6 +1778,18 @@ window.__ModuleLoader__.load({
             seen.add(other)
             if (rectanglesOverlap(rect, other, 5)) count += 1
           }
+        }
+        // A label must not sit on top of another edge's line either.
+        const nearby = new Set()
+        const probe = { x: rect.x - 6, y: rect.y - 6, width: rect.width + 12, height: rect.height + 12 }
+        for (const key of cellsFor(probe)) {
+          const bucket = segmentGrid.get(key)
+          if (bucket === undefined) continue
+          for (const segment of bucket) nearby.add(segment)
+        }
+        for (const segment of nearby) {
+          if (segment.owner === owner) continue
+          if (segmentsIntersectRect(segment.a, segment.b, rect, 6)) count += 1
         }
         return count
       }
@@ -1762,16 +1841,16 @@ window.__ModuleLoader__.load({
         if (box === null) return candidates
         // A numbered label sits directly on the edge (the chip masks the line
         // behind it); text labels are pushed beside the edge.
-        const fractions = onLine ? [0.5, 0.4, 0.6, 0.3, 0.7] : [0.5, 0.36, 0.64, 0.24, 0.76]
-        const offsets = onLine ? [0, 13, -13] : [18, -18, 34, -34, 52, -52]
+        const fractions = onLine ? [0.5, 0.4, 0.6, 0.3, 0.7, 0.2, 0.8] : [0.5, 0.34, 0.66, 0.22, 0.78, 0.12, 0.88]
+        const offsets = onLine ? [0, 13, -13] : [18, -18, 34, -34, 52, -52, 74, -74]
         if (points.length === 2) {
           const normal = perpendicular(points[0], points[1])
           const basePoints = fractions.map((fraction) => ({
             x: points[0].x + (points[1].x - points[0].x) * fraction,
             y: points[0].y + (points[1].y - points[0].y) * fraction,
           }))
-          // Embedded numbers go on the line first; side offsets are only a fallback.
-          for (const base of basePoints) candidates.push(base)
+          // Embedded numbers go on the line first; text labels only sit beside it.
+          if (onLine) for (const base of basePoints) candidates.push(base)
           for (const offset of offsets) {
             if (offset === 0) continue
             for (const base of basePoints) {
@@ -1784,7 +1863,7 @@ window.__ModuleLoader__.load({
         for (let position = 0; position < points.length - 1; position += 1) {
           const from = points[position]
           const to = points[position + 1]
-          for (const fraction of [0.5, 0.28, 0.72]) {
+          for (const fraction of [0.5, 0.28, 0.72, 0.16, 0.84]) {
             basePoints.push({
               x: from.x + (to.x - from.x) * fraction,
               y: from.y + (to.y - from.y) * fraction,
@@ -1816,20 +1895,36 @@ window.__ModuleLoader__.load({
           rect: { x: candidate.x - box.width / 2, y: candidate.y - box.height / 2, width: box.width, height: box.height },
         }
       }
-      const placeLabel = (candidates, box) => {
-        if (box === null || candidates.length === 0) return null
-        let best = candidates[0]
+      const placeLabel = (candidates, box, owner, makeFallback) => {
+        if (box === null) return null
+        let best = null
         let bestOverlap = Infinity
-        for (const candidate of candidates) {
-          const rect = { x: candidate.x - box.width / 2, y: candidate.y - box.height / 2, width: box.width, height: box.height }
-          const overlap = collisionCount(rect)
-          if (overlap === 0) return { candidate, rect }
-          if (overlap < bestOverlap) { bestOverlap = overlap; best = candidate }
+        const evaluate = (list) => {
+          for (const candidate of list) {
+            const rect = { x: candidate.x - box.width / 2, y: candidate.y - box.height / 2, width: box.width, height: box.height }
+            const overlap = collisionCount(rect, owner)
+            if (overlap === 0) return { candidate, rect }
+            if (overlap < bestOverlap) { bestOverlap = overlap; best = candidate }
+          }
+          return null
         }
+        const direct = evaluate(candidates)
+        if (direct !== null) return direct
+        if (typeof makeFallback === 'function') {
+          const fallback = evaluate(makeFallback())
+          if (fallback !== null) return fallback
+        }
+        if (best === null) return null
         return {
           candidate: best,
           rect: { x: best.x - box.width / 2, y: best.y - box.height / 2, width: box.width, height: box.height },
         }
+      }
+
+      const resolvedShapeFor = (edge, kind) => {
+        const shape = edgeShapes[transitionKey(edge.from, edge.to)]
+        if (shape === 'curve' || shape === 'straight' || shape === 'rounded') return shape
+        return kind === 'forward' || kind === 'self' ? 'curve' : 'rounded'
       }
 
       // Self loops draw above their state.
@@ -1846,11 +1941,6 @@ window.__ModuleLoader__.load({
           y: 0.25 * start.y + 0.5 * apex.y + 0.25 * end.y,
         }
         const box = labelBox(edge)
-        const candidates = []
-        if (box !== null) {
-          if (box.numbered) candidates.push(arcMid)
-          for (const offset of [34, 50, 68]) candidates.push({ x: node.cx, y: node.y - 52 - offset - box.height / 2 + 12 })
-        }
         const curvePoints = []
         for (let step = 0; step <= 16; step += 1) {
           const ratio = step / 16
@@ -1860,15 +1950,31 @@ window.__ModuleLoader__.load({
             y: inverse * inverse * start.y + 2 * inverse * ratio * apex.y + ratio * ratio * end.y,
           })
         }
-        const customPlacement = labelPlacementFor(edge)
-        const placed = customPlacement !== null
-          ? placeCustomLabel(curvePoints, box, customPlacement, box !== null && box.numbered)
-          : placeLabel(candidates, box)
-        if (placed !== null) { labelRects.push(placed.rect); insertOccupied(placed.rect) }
+        const candidates = []
+        if (box !== null) {
+          if (box.numbered) {
+            candidates.push(arcMid)
+            candidates.push(curvePoints[5])
+            candidates.push(curvePoints[11])
+          }
+          // Classic placement above the arc; if an incoming edge runs through
+          // the middle, the side candidates keep the label inside the box width
+          // while staying clear of the centre line.
+          for (const offset of [34, 50, 68]) candidates.push({ x: node.cx, y: node.y - 52 - offset - box.height / 2 + 12 })
+          const sideOffset = box.width / 2 + 8
+          for (const extra of [0, 14, 28, 42, 56]) {
+            for (const side of [-1, 1]) {
+              candidates.push({
+                x: node.cx + side * sideOffset,
+                y: node.y - 8 - box.height / 2 - extra,
+              })
+            }
+          }
+        }
         annotated.push({
           edge, kind: 'self', points: [start, apex, end], labelPoints: curvePoints,
           arrowDirection: { x: end.x - apex.x, y: end.y - apex.y },
-          box, labelCenter: placed === null ? null : placed.candidate,
+          box, candidates, customPlacement: labelPlacementFor(edge), labelCenter: null,
         })
       }
 
@@ -1878,7 +1984,7 @@ window.__ModuleLoader__.load({
         const target = nodes.get(edge.to)
         const box = labelBox(edge)
         const rankDelta = rank.get(edge.to) - rank.get(edge.from)
-        if (!backEdges.has(edgeIndex) && rankDelta > 4) {
+        if (!backEdges.has(edgeIndex) && rankDelta > 1) {
           // Long forward edges are routed through a side channel instead of
           // hundreds of waypoints, so dense state machines stay fast to lay out.
           const sideRight = (source.cx + target.cx) / 2 >= graphCenter
@@ -1889,31 +1995,43 @@ window.__ModuleLoader__.load({
           const connection = connectionOverride(edge)
           const start = connection !== null && connection.fromAngle !== undefined
             ? boxAnchorAtAngle(source, connection.fromAngle)
-            : { x: sideRight ? source.x + source.width : source.x, y: source.cy }
+            : { x: source.cx, y: source.y + source.height }
           const end = connection !== null && connection.toAngle !== undefined
             ? boxAnchorAtAngle(target, connection.toAngle)
-            : { x: sideRight ? target.x + target.width : target.x, y: target.cy }
-          const points = shiftMiddle([start, { x: sideX, y: source.cy }, { x: sideX, y: target.cy }, end], routeOffsetFor(edge))
+            : { x: target.cx, y: target.y }
+          const lane = 14 + (backSequence % 5) * 14
+          const exitY = source.y + source.height + lane
+          const enterY = target.y - lane
+          const points = shiftMiddle([
+            start,
+            { x: sideX, y: exitY },
+            { x: sideX, y: enterY },
+            { x: target.cx, y: enterY },
+            end,
+          ], routeOffsetFor(edge))
           const channelX = points.length > 2 ? points[1].x : sideX
+          const channelTop = Math.min(points[1].y, points[2].y)
+          const channelBottom = Math.max(points[1].y, points[2].y)
           const candidates = []
           if (box !== null) {
-            for (const fraction of [0.5, 0.32, 0.68, 0.2, 0.8]) {
-              const y = source.cy + (target.cy - source.cy) * fraction
+            for (const fraction of [0.5, 0.32, 0.68, 0.2, 0.8, 0.1, 0.9]) {
+              const y = channelTop + (channelBottom - channelTop) * fraction
               if (box.numbered) candidates.push({ x: channelX, y })
-              for (const outward of [18, 36, 56]) {
+              for (const outward of [18, 36, 56, 78]) {
                 candidates.push({ x: channelX + (sideRight ? box.width / 2 + outward : -box.width / 2 - outward), y })
+              }
+              for (const inward of [box.width / 2 + 18, box.width / 2 + 36]) {
+                candidates.push({ x: channelX + (sideRight ? -inward : inward), y })
               }
             }
           }
-          const customPlacement = labelPlacementFor(edge)
-          const placed = customPlacement !== null
-            ? placeCustomLabel(points, box, customPlacement, box !== null && box.numbered)
-            : placeLabel(candidates, box)
-          if (placed !== null) { labelRects.push(placed.rect); insertOccupied(placed.rect) }
           annotated.push({
             edge, kind: 'long', points, labelPoints: points,
-            arrowDirection: { x: end.x - points[points.length - 2].x, y: 0 },
-            box, labelCenter: placed === null ? null : placed.candidate,
+            arrowDirection: {
+              x: end.x - points[points.length - 2].x,
+              y: end.y - points[points.length - 2].y,
+            },
+            box, candidates, customPlacement: labelPlacementFor(edge), labelCenter: null,
           })
           return
         }
@@ -1926,31 +2044,43 @@ window.__ModuleLoader__.load({
           const connection = connectionOverride(edge)
           const start = connection !== null && connection.fromAngle !== undefined
             ? boxAnchorAtAngle(source, connection.fromAngle)
-            : { x: sideRight ? source.x + source.width : source.x, y: source.cy }
+            : { x: source.cx, y: source.y }
           const end = connection !== null && connection.toAngle !== undefined
             ? boxAnchorAtAngle(target, connection.toAngle)
-            : { x: sideRight ? target.x + target.width : target.x, y: target.cy }
-          const points = shiftMiddle([start, { x: sideX, y: source.cy }, { x: sideX, y: target.cy }, end], routeOffsetFor(edge))
+            : { x: target.cx, y: target.y + target.height }
+          const lane = 14 + (backSequence % 5) * 14
+          const exitY = source.y - lane
+          const enterY = target.y + target.height + lane
+          const points = shiftMiddle([
+            start,
+            { x: sideX, y: exitY },
+            { x: sideX, y: enterY },
+            { x: target.cx, y: enterY },
+            end,
+          ], routeOffsetFor(edge))
           const channelX = points.length > 2 ? points[1].x : sideX
+          const channelTop = Math.min(points[1].y, points[2].y)
+          const channelBottom = Math.max(points[1].y, points[2].y)
           const candidates = []
-          if (box !== null && Math.abs(target.cy - source.cy) > 30) {
-            for (const fraction of [0.5, 0.34, 0.66, 0.22, 0.78]) {
-              const y = source.cy + (target.cy - source.cy) * fraction
+          if (box !== null) {
+            for (const fraction of [0.5, 0.34, 0.66, 0.22, 0.78, 0.12, 0.88]) {
+              const y = channelTop + (channelBottom - channelTop) * fraction
               if (box.numbered) candidates.push({ x: channelX, y })
-              for (const outward of [20, 38, 58]) {
+              for (const outward of [20, 38, 58, 80]) {
                 candidates.push({ x: channelX + (sideRight ? box.width / 2 + outward : -box.width / 2 - outward), y })
+              }
+              for (const inward of [box.width / 2 + 20, box.width / 2 + 38]) {
+                candidates.push({ x: channelX + (sideRight ? -inward : inward), y })
               }
             }
           }
-          const customPlacement = labelPlacementFor(edge)
-          const placed = customPlacement !== null
-            ? placeCustomLabel(points, box, customPlacement, box !== null && box.numbered)
-            : placeLabel(candidates, box)
-          if (placed !== null) { labelRects.push(placed.rect); insertOccupied(placed.rect) }
           annotated.push({
             edge, kind: 'back', points, labelPoints: points,
-            arrowDirection: { x: end.x - points[points.length - 2].x, y: 0 },
-            box, labelCenter: placed === null ? null : placed.candidate,
+            arrowDirection: {
+              x: end.x - points[points.length - 2].x,
+              y: end.y - points[points.length - 2].y,
+            },
+            box, candidates, customPlacement: labelPlacementFor(edge), labelCenter: null,
           })
           return
         }
@@ -1965,20 +2095,63 @@ window.__ModuleLoader__.load({
           : boxAnchor(target, route[route.length - 2])
         const points = shiftMiddle([start].concat(route.slice(1, -1)).concat([end]), routeOffsetFor(edge))
         const candidates = candidatesAlong(points, box, box !== null && box.numbered)
-        const customPlacement = labelPlacementFor(edge)
-        const placed = customPlacement !== null
-          ? placeCustomLabel(points, box, customPlacement, box !== null && box.numbered)
-          : placeLabel(candidates, box)
-        if (placed !== null) { labelRects.push(placed.rect); insertOccupied(placed.rect) }
         annotated.push({
           edge, kind: 'forward', points, labelPoints: points,
           arrowDirection: {
             x: end.x - points[points.length - 2].x,
             y: end.y - points[points.length - 2].y,
           },
-          box, labelCenter: placed === null ? null : placed.candidate,
+          box, candidates, customPlacement: labelPlacementFor(edge), labelCenter: null,
         })
       })
+
+      // --- labels: place after every edge path is known ---------------------
+      // A label must not cover another edge's line, another label or a box.
+      const routeForItem = (item) => {
+        const shape = resolvedShapeFor(item.edge, item.kind)
+        if (item.kind === 'self') {
+          return shape === 'curve'
+            ? sampleQuadraticPoints(item.points[0], item.points[1], item.points[2], 16)
+            : item.points
+        }
+        return shape === 'curve' ? sampleSmoothPoints(item.points, 8) : item.points
+      }
+      for (const item of annotated) {
+        const route = routeForItem(item)
+        for (let index = 0; index < route.length - 1; index += 1) {
+          const segment = { a: route[index], b: route[index + 1], owner: item }
+          insertSegment(segment)
+        }
+      }
+      occupancy.clear()
+      for (const rect of nodeRects) insertOccupied({ x: rect.x - 6, y: rect.y - 6, width: rect.width + 12, height: rect.height + 12 })
+      for (const item of annotated) {
+        if (item.box === null) { item.labelCenter = null; continue }
+        const route = routeForItem(item)
+        const makeFallback = () => {
+          const extras = []
+          const base = Math.max(item.box.width, item.box.height) / 2 + 16
+          for (const fraction of [0.5, 0.32, 0.68, 0.18, 0.82]) {
+            const location = pointAtPolylinePercent(route, fraction)
+            if (location === null) continue
+            for (const extra of [0, 18, 40, 70, 105, 145, 190]) {
+              const distance = base + extra
+              for (const sign of [1, -1]) {
+                extras.push({
+                  x: location.point.x + location.normal.x * sign * distance,
+                  y: location.point.y + location.normal.y * sign * distance,
+                })
+              }
+            }
+          }
+          return extras
+        }
+        const placed = item.customPlacement !== null
+          ? placeCustomLabel(item.labelPoints || item.points, item.box, item.customPlacement, item.box.numbered)
+          : placeLabel(item.candidates, item.box, item, makeFallback)
+        item.labelCenter = placed === null ? null : placed.candidate
+        if (placed !== null) { labelRects.push(placed.rect); insertOccupied(placed.rect) }
+      }
 
       // --- edge colours: incident edges get different palette slots ---------
       annotated.forEach((item, index) => {
@@ -2043,14 +2216,12 @@ window.__ModuleLoader__.load({
       const outputEdges = annotated.map(item => {
         const points = item.points.map(point => ({ x: point.x + shiftX, y: point.y + shiftY }))
         let path
-        const shape = edgeShapes[transitionKey(item.edge.from, item.edge.to)]
         const selfCurve = item.kind === 'self' && points.length >= 3
           ? 'M' + points[0].x.toFixed(1) + ',' + points[0].y.toFixed(1)
             + ' Q' + points[1].x.toFixed(1) + ',' + points[1].y.toFixed(1)
             + ' ' + points[2].x.toFixed(1) + ',' + points[2].y.toFixed(1)
           : ''
-        const defaultShape = item.kind === 'forward' ? 'curve' : (item.kind === 'self' ? 'curve' : 'rounded')
-        const resolvedShape = shape === 'curve' || shape === 'straight' || shape === 'rounded' ? shape : defaultShape
+        const resolvedShape = resolvedShapeFor(item.edge, item.kind)
         if (resolvedShape === 'straight') path = straightPolylinePath(points)
         else if (resolvedShape === 'rounded') path = roundedPolylinePath(points, 22)
         else path = item.kind === 'self' ? selfCurve : smoothPolylinePath(points)

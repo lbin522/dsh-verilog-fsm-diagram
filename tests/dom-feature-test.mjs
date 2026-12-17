@@ -320,10 +320,13 @@ pointer('pointerup', q('.vfsm-canvas'), { x: sourceNode.x + 8, y: sourceNode.y +
 const edgePathAfter = findStartEdge().querySelector('.vfsm-edge-line').getAttribute('d')
 assert.notEqual(edgePathAfter, edgePathBefore, 'dragging an edge endpoint did not move the connection point')
 const startAfter = pathStartPoint(edgePathAfter)
-const left = sourceNode.x
-const right = sourceNode.x + sourceNode.width
-const top = sourceNode.y
-const bottom = sourceNode.y + sourceNode.height
+// Label placement can change the automatic origin shift while dragging, so
+// compare the endpoint with the box position after the layout settles.
+const sourceAfter = nodeRect('IDLE')
+const left = sourceAfter.x
+const right = sourceAfter.x + sourceAfter.width
+const top = sourceAfter.y
+const bottom = sourceAfter.y + sourceAfter.height
 const onBoundary = Math.min(
   Math.abs(startAfter.x - left), Math.abs(startAfter.x - right),
   Math.abs(startAfter.y - top), Math.abs(startAfter.y - bottom),

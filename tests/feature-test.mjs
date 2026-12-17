@@ -367,6 +367,91 @@ assert.ok(selfFrom(straightDiagram).path.includes(' L') && !selfFrom(straightDia
 assert.ok(selfFrom(roundedDiagram).path.includes('Q') && selfFrom(roundedDiagram).path.includes('L'),
   'rounded shape must have rounded corners: ' + selfFrom(roundedDiagram).path)
 console.log('edge shapes: OK')
+// Auto layout cleanliness: no edge through a box and no label over another
+// edge, another label or a box (including skip/back/self edges).
+const cleanRows = [
+  { from: 'S0', cond: 'go0', to: 'S2' }, { from: 'S0', cond: 'go1', to: 'S1' },
+  { from: 'S1', cond: 'go2', to: 'S4' }, { from: 'S2', cond: 'go3', to: 'S0' },
+  { from: 'S2', cond: 'go4', to: 'S5' }, { from: 'S3', cond: 'go5', to: 'S5' },
+  { from: 'S4', cond: 'go6', to: 'S3' }, { from: 'S5', cond: 'go7', to: 'S0' },
+  { from: 'S5', cond: 'go8', to: 'S2' }, { from: 'S5', cond: 'go9', to: 'S5' },
+]
+const cleanGenerated = generateVerilogFromTable({ moduleName: 'clean_fsm', stateVar: 'state', clock: 'clk', reset: 'rst_n', rows: cleanRows })
+const cleanFsm = parseVerilog(cleanGenerated.code).fsms[0]
+const sampleEdgePath = (path) => {
+  const tokens = path.match(/[MLQC]|[-\d.]+/g)
+  const points = []
+  let index = 0
+  let cursor = null
+  while (index < tokens.length) {
+    const command = tokens[index++]
+    if (command === 'M' || command === 'L') {
+      const x = Number(tokens[index++]); const y = Number(tokens[index++])
+      cursor = { x, y }; points.push(cursor)
+    } else if (command === 'Q' || command === 'C') {
+      const count = command === 'Q' ? 4 : 6
+      const numbers = []
+      for (let k = 0; k < count; k += 1) numbers.push(Number(tokens[index++]))
+      const start = cursor
+      const steps = 16
+      for (let k = 1; k <= steps; k += 1) {
+        const u = k / steps; const v = 1 - u
+        if (command === 'Q') {
+          points.push({ x: v * v * start.x + 2 * v * u * numbers[0] + u * u * numbers[2],
+            y: v * v * start.y + 2 * v * u * numbers[1] + u * u * numbers[3] })
+        } else {
+          points.push({
+            x: v * v * v * start.x + 3 * v * v * u * numbers[0] + 3 * v * u * u * numbers[2] + u * u * u * numbers[4],
+            y: v * v * v * start.y + 3 * v * v * u * numbers[1] + 3 * v * u * u * numbers[3] + u * u * u * numbers[5],
+          })
+        }
+      }
+      cursor = command === 'Q'
+        ? { x: numbers[2], y: numbers[3] }
+        : { x: numbers[4], y: numbers[5] }
+    } else {
+      index += 1
+    }
+  }
+  return points
+}
+const pathHitsRect = (points, rect, margin) => {
+  for (let i = 0; i < points.length; i += 1) {
+    const point = points[i]
+    if (point.x > rect.x - margin && point.x < rect.x + rect.width + margin
+      && point.y > rect.y - margin && point.y < rect.y + rect.height + margin) return true
+  }
+  return false
+}
+const cleanDiagram = layoutFsm(cleanFsm)
+const cleanPaths = cleanDiagram.edges.map(edge => sampleEdgePath(edge.path))
+cleanDiagram.edges.forEach((edge, edgeIndex) => {
+  cleanDiagram.nodes.forEach((node) => {
+    if (edge.from === node.name || edge.to === node.name) return
+    assert.ok(!pathHitsRect(cleanPaths[edgeIndex], { x: node.x, y: node.y, width: node.width, height: node.height }, 1),
+      `edge ${edge.from}->${edge.to} cuts through box ${node.name}`)
+  })
+  assert.ok(edge.labelRect !== null, `edge ${edge.from}->${edge.to} lost its label`)
+  cleanDiagram.nodes.forEach((node) => {
+    assert.ok(!pathHitsRect([{ x: edge.labelRect.x, y: edge.labelRect.y }], { x: node.x, y: node.y, width: node.width, height: node.height }, -edge.labelRect.width),
+      'label overlaps a box')
+    const rect = { x: node.x, y: node.y, width: node.width, height: node.height }
+    assert.ok(!(edge.labelRect.x < rect.x + rect.width && edge.labelRect.x + edge.labelRect.width > rect.x
+      && edge.labelRect.y < rect.y + rect.height && edge.labelRect.y + edge.labelRect.height > rect.y),
+      `label on ${edge.from}->${edge.to} overlaps box ${node.name}`)
+  })
+  cleanDiagram.edges.forEach((other, otherIndex) => {
+    if (otherIndex === edgeIndex) return
+    if (other.labelRect !== null) {
+      const a = edge.labelRect; const b = other.labelRect
+      assert.ok(!(a.x < b.x + b.width && a.x + a.width > b.x && a.y < b.y + b.height && a.y + a.height > b.y),
+        `labels overlap: ${edge.from}->${edge.to} and ${other.from}->${other.to}`)
+    }
+    assert.ok(!pathHitsRect(cleanPaths[otherIndex], edge.labelRect, 1),
+      `label on ${edge.from}->${edge.to} overlaps edge ${other.from}->${other.to}`)
+  })
+})
+console.log('auto layout cleanliness: OK')
 console.log('edge colours: OK')
 console.log('ALL FEATURE TESTS PASSED (incl. edge colours)')
 
