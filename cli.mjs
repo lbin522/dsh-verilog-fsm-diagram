@@ -9,7 +9,7 @@
  * Usage:
  *   node cli.mjs <verilog.v> --list
  *   node cli.mjs <verilog.v> [--fsm <module|stateVar|index>] [--out <dir-or-file>]
- *               [--numbered] [--title <text>] [--legend-title <text>] [--all]
+ *               [--numbered] [--star] [--title <text>] [--legend-title <text>] [--all]
  *
  * Notes:
  *   - SVG only (the plugin UI itself also exports SVG);
@@ -83,17 +83,18 @@ const LIGHT_COLORS = {
 function usage() {
   console.error(
     'usage: node cli.mjs <verilog.v> [--list] [--fsm <module|stateVar|index>] ' +
-    '[--out <dir-or-file>] [--numbered] [--title <text>] [--legend-title <text>] [--all]'
+    '[--out <dir-or-file>] [--numbered] [--star] [--title <text>] [--legend-title <text>] [--all]'
   )
 }
 
 function parseArgs(argv) {
-  const args = { input: '', list: false, fsm: '', out: '', numbered: false, all: false, title: '', legendTitle: '' }
+  const args = { input: '', list: false, fsm: '', out: '', numbered: false, star: false, all: false, title: '', legendTitle: '' }
   const rest = []
   for (let i = 0; i < argv.length; i += 1) {
     const value = argv[i]
     if (value === '--list') args.list = true
     else if (value === '--numbered') args.numbered = true
+    else if (value === '--star') args.star = true
     else if (value === '--all') args.all = true
     else if (value === '--fsm') args.fsm = argv[++i] || ''
     else if (value === '--out') args.out = argv[++i] || ''
@@ -120,7 +121,14 @@ function selectFsms(fsms, selector, all) {
 }
 
 function svgFor(fsm, args) {
-  const diagram = internals.layoutFsm(fsm, {})
+  const numbering = internals.buildConditionNumbering(fsm)
+  const modes = internals.edgeModeMap(fsm, args.numbered, {}, numbering)
+  const diagram = internals.layoutFsm(fsm, {
+    layoutStyle: args.star ? 'star' : 'layered',
+    labelModes: modes,
+    edgeNumbers: numbering.edgeNumbers,
+    fallbackNumbers: numbering.fallbackNumbers,
+  })
   const base = {
     colors: LIGHT_COLORS,
     labels: {
@@ -129,16 +137,15 @@ function svgFor(fsm, args) {
       legend: args.legendTitle !== '' ? args.legendTitle : 'Conditions',
     },
   }
-  if (args.numbered) {
-    const numbering = internals.buildConditionNumbering(fsm)
-    return internals.svgDocument(diagram, {
-      ...base,
-      numbered: true,
-      numberMap: numbering.numberMap,
-      legend: numbering.legend,
-    })
-  }
-  return internals.svgDocument(diagram, base)
+  return internals.svgDocument(diagram, {
+    ...base,
+    numbered: args.numbered,
+    numberMap: numbering.numberMap,
+    edgeNumbers: numbering.edgeNumbers,
+    fallbackNumbers: numbering.fallbackNumbers,
+    edgeModes: modes,
+    legend: internals.legendForEdgeModes(fsm, numbering, modes),
+  })
 }
 
 function outputPath(input, fsm, out) {

@@ -1,6 +1,6 @@
 {
   "meta": {
     "title": "Verilog FSM diagram",
-    "description": "Turns Verilog FSM code into a state-transition diagram: parses case-based state machines, renders an interactive SVG with global or per-edge numbered conditions, and generates synthesizable Verilog from an editable transition table."
+    "description": "Turns Verilog FSM code into an interactive state-transition diagram: edit states, edges, labels and reset/set priority arrows on the diagram; move a reset/set arrow’s target connection point around the box, bend its shaft and drag its start anchor; show only the if-condition name on each reset/set arrow; add or delete reset/set priority branches; reconnect with U/C; regenerate routes after moving connection points; change all edge shapes in one click with full rule-based re-layout and re-routing; distribute detours over both sides; draw top-level synchronous set/reset priority branches like reset arrows; number long conditions by table row index; and generate synthesizable Verilog from the table."
   }
 }

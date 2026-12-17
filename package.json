@@ -1,8 +1,8 @@
 {
   "name": "@local/verilog-fsm-diagram",
-  "version": "2.6.0",
+  "version": "3.6.0",
   "private": true,
-  "description": "Convert Verilog FSMs into interactive state diagrams, keep the Verilog source and transition table in sync, save diagrams in separate maintainable project files, customize labels and edge styles, generate synthesizable Verilog from editable transition tables, and open the panel in its own window.",
+  "description": "Convert Verilog FSMs into interactive state diagrams with direct diagram editing (add/delete states and edges, edit labels, reconnect with U/C, condition prompt for new connections, route regeneration after moving connection points), reset/set arrows whose target connection point, start anchor and shaft are movable like edges, whose visible labels show only the if-condition name, and which can be added/edited/deleted, one-click all-edge shape change with full rule-based re-layout and re-routing, balanced left/right channel routing, detection of top-level set/reset priority branches, condition numbering by table row index, priority-preserving if/else branches, fresh smooth curves on shape changes, separate project files, custom edge styles, layered/star layouts, synthesizable Verilog generation and a standalone window.",
   "type": "module",
   "exports": {
     ".": "./index.js",

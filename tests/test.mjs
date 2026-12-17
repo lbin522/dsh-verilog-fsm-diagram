@@ -86,7 +86,7 @@ assert.deepEqual(Array.from(edges), [
   'IDLE->START:start',
   'RUN->STOP:done',
   'START->RUN:done',
-  'START->START:!done',
+  'START->START:',
   'STOP->IDLE:',
 ])
 console.log('three-segment sample: OK')
@@ -118,7 +118,7 @@ assert.equal(two.fsms.length, 1)
 assert.equal(two.fsms[0].style, 'two')
 assert.equal(two.fsms[0].resetState, 'S0')
 assert.deepEqual(Array.from(two.fsms[0].transitions, (e) => `${e.from}->${e.to}:${e.labels.join('|')}`).sort(), [
-  'S0->S1:a', 'S1->S1:!b', 'S1->S2:b', 'S2->S0:',
+  'S0->S1:a', 'S1->S1:', 'S1->S2:b', 'S2->S0:',
 ])
 console.log('two-segment sample: OK')
 
@@ -237,7 +237,7 @@ assert.ok(svg.startsWith('<svg'))
 assert.ok(svg.includes('</svg>'))
 assert.ok(svg.includes('data-state="IDLE"'))
 assert.ok(svg.includes('is-selected'))
-assert.ok(svg.includes('!done'))
+assert.ok(svg.includes('>3</text>'), 'fallback branch should display its table row number')
 assert.ok(!svg.includes('NaN'))
 console.log('layout + svg: OK')
 console.log('ALL TESTS PASSED (incl. layout)')
@@ -268,7 +268,7 @@ assert.equal(ternary.fsms.length, 1)
 const ternEdges = Array.from(ternary.fsms[0].transitions, (e) => `${e.from}->${e.to}:${e.labels.join('|')}`).sort()
 console.log('TERNARY EDGES', ternEdges)
 assert.deepEqual(ternEdges, [
-  'A->B:go', 'A->C:!go', 'B->A:en && sel', 'B->B:en && !sel', 'B->C:!en', 'C->A:',
+  'A->B:go', 'A->C:', 'B->A:en && sel', 'B->B:en', 'B->C:', 'C->A:',
 ])
 console.log('ternary sample: OK')
 console.log('ALL TESTS PASSED (incl. ternary)')

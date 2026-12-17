@@ -762,6 +762,110 @@ window.__ModuleLoader__.load({
       }).join(' && ')
     }
 
+    /**
+     * Branch text without inherited negations. A lower-priority `else if`
+     * branch only needs its own condition; its order in the transition table
+     * (the branch priority) carries the negations of earlier branches.
+     */
+    function shortConditionsToText(conditions) {
+      const parts = []
+      const seen = new Set()
+      for (const condition of conditions) {
+        if (condition.negated) continue
+        const text = condition.text
+        if (text === '' || seen.has(text)) continue
+        seen.add(text)
+        parts.push(text)
+      }
+      if (parts.length <= 1) return parts.length === 0 ? '' : parts[0]
+      return parts.map((part) => {
+        const grouped = part.charAt(0) === '(' || (part.charAt(0) === '!' && part.charAt(1) === '(')
+        return part.indexOf(' || ') >= 0 && !grouped ? '(' + part + ')' : part
+      }).join(' && ')
+    }
+
+    /**
+     * Number each source state's branches in priority order. The numbers are
+     * stored on the transitions and survive label edits so code generation can
+     * rebuild the original if/else priority without repeating negations.
+     */
+    function normalizeTransitionPriorities(transitions) {
+      const bySource = new Map()
+      const sourceOrder = []
+      for (const transition of transitions) {
+        if (!bySource.has(transition.from)) {
+          bySource.set(transition.from, [])
+          sourceOrder.push(transition.from)
+        }
+        bySource.get(transition.from).push(transition)
+      }
+      for (const from of sourceOrder) {
+        const entries = []
+        let sequence = 0
+        for (const transition of bySource.get(from)) {
+          const labels = Array.isArray(transition.labels) ? transition.labels : []
+          if (labels.length === 0) {
+            entries.push({
+              transition,
+              kind: 'unconditional',
+              priority: transition.unconditionalPriority === undefined ? Infinity : transition.unconditionalPriority,
+              order: sequence++,
+            })
+          } else {
+            const priorities = Array.isArray(transition.labelPriorities) ? transition.labelPriorities : []
+            labels.forEach((label, index) => {
+              entries.push({
+                transition,
+                kind: 'label',
+                index,
+                priority: priorities[index] === undefined ? index + 1 : priorities[index],
+                order: sequence++,
+              })
+            })
+          }
+        }
+        entries.sort((left, right) => {
+          // An unconditional fallback is the final branch of an if/else
+          // chain, so a newly added conditional branch must sort ahead of it
+          // even when its placeholder priority was larger.
+          const leftKind = left.kind === 'unconditional' ? 1 : 0
+          const rightKind = right.kind === 'unconditional' ? 1 : 0
+          if (leftKind !== rightKind) return leftKind - rightKind
+          const leftPriority = Number.isFinite(left.priority) ? left.priority : Number.MAX_SAFE_INTEGER
+          const rightPriority = Number.isFinite(right.priority) ? right.priority : Number.MAX_SAFE_INTEGER
+          return (leftPriority - rightPriority) || (left.order - right.order)
+        })
+        for (const entry of entries) {
+          if (entry.kind === 'unconditional') {
+            entry.transition.unconditionalPriority = entries.indexOf(entry) + 1
+            delete entry.transition.labelPriorities
+          }
+        }
+        // Assign compact priorities per branch. A transition can own several
+        // labels, so group the positions through a small index map.
+        const positions = new Map()
+        entries.forEach((entry, position) => positions.set(entry, position + 1))
+        for (const transition of bySource.get(from)) {
+          const labels = Array.isArray(transition.labels) ? transition.labels : []
+          if (labels.length === 0) {
+            const entry = entries.find(candidate => candidate.transition === transition && candidate.kind === 'unconditional')
+            if (entry !== undefined) transition.unconditionalPriority = positions.get(entry)
+            delete transition.labelPriorities
+          } else {
+            const priorities = []
+            labels.forEach((label, index) => {
+              const entry = entries.find(candidate => candidate.transition === transition
+                && candidate.kind === 'label' && candidate.index === index)
+              priorities.push(entry === undefined ? index + 1 : positions.get(entry))
+            })
+            transition.labelPriorities = priorities
+            delete transition.unconditionalPriority
+          }
+        }
+      }
+      return transitions
+    }
+
     /** Negate a condition expression with minimal parentheses. */
     function negateCondition(text) {
       if (text === '') return ''
@@ -841,8 +945,144 @@ window.__ModuleLoader__.load({
       return null
     }
 
+    /** Direct assignments to nextVar at the top level of a branch. */
+    function directNextAssignments(node, nextVar) {
+      const found = []
+      const visit = (current) => {
+        if (current === undefined || current === null) return
+        if (current.kind === 'assign') {
+          if (selectorId(current.lhs) === nextVar) found.push(current)
+          return
+        }
+        if (current.kind === 'block') {
+          for (const child of current.body) visit(child)
+        }
+      }
+      visit(node)
+      return found
+    }
+
+    /** Find the chain of enclosing `if` nodes around a case statement. */
+    function findCaseTrail(node, target, trail) {
+      if (node === undefined || node === null) return null
+      if (node === target) return trail
+      if (node.kind === 'block') {
+        for (const child of node.body) {
+          const found = findCaseTrail(child, target, trail)
+          if (found !== null) return found
+        }
+        return null
+      }
+      if (node.kind === 'if') {
+        const inThen = findCaseTrail(node.then, target, trail.concat([{ node, branch: 'then' }]))
+        if (inThen !== null) return inThen
+        if (node.else !== null && node.else !== undefined) {
+          return findCaseTrail(node.else, target, trail.concat([{ node, branch: 'else' }]))
+        }
+        return null
+      }
+      if (node.kind === 'case') {
+        for (const item of node.items) {
+          const found = findCaseTrail(item.body, target, trail)
+          if (found !== null) return found
+        }
+        return null
+      }
+      if (node.kind === 'loop') return findCaseTrail(node.body, target, trail)
+      return null
+    }
+
+    /**
+     * Top-level `if (a) next = RUN; else case (...)` overrides have the same
+     * priority as a reset: one condition decides the next state for every
+     * current state. Return them outer-to-inner as raw assignments; the target
+     * is resolved once state labels are known.
+     */
+    function findPriorityOverrides(blocks, nextVar, caseNode) {
+      const overrides = []
+      for (const block of blocks) {
+        if (block === undefined || block === null || block.body === undefined) continue
+        const trail = findCaseTrail(block.body, caseNode, [])
+        if (trail === null) continue
+        for (const entry of trail) {
+          const sibling = entry.branch === 'then' ? entry.node.else : entry.node.then
+          if (sibling === undefined || sibling === null) continue
+          const assigns = directNextAssignments(sibling, nextVar)
+          if (assigns.length === 0) continue
+          const assignment = assigns[assigns.length - 1]
+          const conditionText = entry.branch === 'then'
+            ? negateCondition(tokensToText(entry.node.cond))
+            : tokensToText(entry.node.cond)
+          if (conditionText === '') continue
+          overrides.push({ conditionText, rhsTokens: assignment.rhs, line: assignment.line })
+        }
+        break
+      }
+      return overrides
+    }
+
+    /**
+     * Synchronous set/reset in a three-segment state register:
+     *   if (a) state <= RUN; else state <= next;
+     * The condition has reset priority even when it is not named rst/reset.
+     * A matching reset-named branch is already handled by findReset and is
+     * deduplicated when the FSM is assembled.
+     */
+    function findClockedPriorityOverrides(block, stateVar, nextVar) {
+      const overrides = []
+      const statements = block.body !== undefined && block.body.kind === 'block' ? block.body.body : [block.body]
+      for (const node of statements) {
+        if (node === undefined || node === null || node.kind !== 'if') continue
+        const thenAssigns = directNextAssignments(node.then, stateVar)
+        const elseAssigns = node.else === null || node.else === undefined
+          ? []
+          : directNextAssignments(node.else, stateVar)
+        if (thenAssigns.length === 0 && elseAssigns.length === 0) continue
+        const thenLast = thenAssigns.length > 0 ? thenAssigns[thenAssigns.length - 1] : null
+        const elseLast = elseAssigns.length > 0 ? elseAssigns[elseAssigns.length - 1] : null
+        const thenIsNext = thenLast !== null && simpleId(thenLast.rhs) === nextVar
+        const elseIsNext = elseLast !== null && simpleId(elseLast.rhs) === nextVar
+        const conditionText = tokensToText(node.cond)
+        if (conditionText === '') continue
+        if (thenLast !== null && !thenIsNext && elseIsNext) {
+          overrides.push({ conditionText, rhsTokens: thenLast.rhs, line: thenLast.line })
+          continue
+        }
+        if (elseLast !== null && !elseIsNext && thenIsNext) {
+          overrides.push({ conditionText: negateCondition(conditionText), rhsTokens: elseLast.rhs, line: elseLast.line })
+          continue
+        }
+        // Reset/set chain: if (...) state <= T1; else if (...) state <= T2;
+        // else state <= next;  Collect each branch that assigns a concrete
+        // state; a reset-named first branch is deduplicated by buildFsm.
+        let cursor = node
+        const entries = []
+        let tail = null
+        while (cursor !== null && cursor !== undefined && cursor.kind === 'if') {
+          const assigns = directNextAssignments(cursor.then, stateVar)
+          const last = assigns.length > 0 ? assigns[assigns.length - 1] : null
+          const cond = tokensToText(cursor.cond)
+          if (cond === '') break
+          entries.push({ conditionText: cond, assign: last })
+          if (cursor.else !== null && cursor.else !== undefined && cursor.else.kind === 'if') {
+            cursor = cursor.else
+            continue
+          }
+          const tailAssigns = directNextAssignments(cursor.else, stateVar)
+          tail = tailAssigns.length > 0 ? tailAssigns[tailAssigns.length - 1] : null
+          break
+        }
+        if (tail === null || simpleId(tail.rhs) !== nextVar) continue
+        for (const entry of entries) {
+          if (entry.assign === null || simpleId(entry.assign.rhs) === nextVar) continue
+          overrides.push({ conditionText: entry.conditionText, rhsTokens: entry.assign.rhs, line: entry.assign.line })
+        }
+      }
+      return overrides
+    }
+
     /** Turn one state register (or self-assigning case) into an FSM model. */
-    function buildFsm(module, clockBlock, reg, caseNode, style, params, valueIndex) {
+    function buildFsm(module, clockBlock, reg, caseNode, style, params, valueIndex, priorityOverrides) {
       const warnings = []
       const eventInfo = clockEventInfo(clockBlock.event)
       const resetInfo = findReset(clockBlock, reg.stateVar)
@@ -974,6 +1214,29 @@ window.__ModuleLoader__.load({
         walkBody(item.body, fromStates, [])
       }
 
+      const priorityResets = []
+      for (const raw of Array.isArray(priorityOverrides) ? priorityOverrides : []) {
+        let target = resolveTarget(raw.rhsTokens, params, valueIndex, labelNames, reg.stateVar, stateRegistry)
+        if (target === null) {
+          const rhsText = tokensToText(unwrapParens(raw.rhsTokens))
+          if (/^[A-Za-z_$][A-Za-z0-9_$]*$/.test(rhsText) && rhsText !== reg.stateVar) {
+            target = { name: rhsText, raw: rhsText }
+            labelNames.add(rhsText)
+          }
+        }
+        if (target === null || target.name === null) {
+          warnings.push({ code: 'warnUnresolvedTarget', params: { line: raw.line, expr: tokensToText(raw.rhsTokens) } })
+          continue
+        }
+        if (resetState !== null && resetCondition !== null
+          && raw.conditionText === resetCondition && target.name === resetState) continue
+        if (priorityResets.some(item => item.condition === raw.conditionText && item.state === target.name)) continue
+        priorityResets.push({ condition: raw.conditionText, state: target.name })
+        addState(target.name)
+        labelNames.add(target.name)
+        stateRegistry.set('text:' + normalizeConst(target.name), target.name)
+      }
+
       if (stateOrder.length === 0) return null
 
       if (resetState !== null && !stateSeen.has(resetState)) {
@@ -983,36 +1246,59 @@ window.__ModuleLoader__.load({
 
       const edgeMap = new Map()
       const quietSelfLoops = new Set()
+      const branchCounts = new Map()
+      const nextBranchPriority = (from) => {
+        const next = (branchCounts.get(from) || 0) + 1
+        branchCounts.set(from, next)
+        return next
+      }
       for (const transition of rawTransitions) {
-        const label = conditionsToText(transition.conditions)
+        const label = shortConditionsToText(transition.conditions)
+        const inheritedFallback = transition.conditions.some(condition => condition.negated)
         for (const from of transition.fromStates) {
           const to = transition.to === null ? from : transition.to
-          if (from === to && label === '') {
+          if (from === to && label === '' && !inheritedFallback) {
             // An unconditional self assignment is usually the `next = current`
             // baseline before the real conditions; keep it only when the state
             // has no other way out, where it is the whole behaviour.
             quietSelfLoops.add(from)
             continue
           }
+          const priority = nextBranchPriority(from)
           const key = from + '\u0000' + to
           let edge = edgeMap.get(key)
           if (edge === undefined) {
-            edge = { from, to, labels: [], unconditional: false }
+            edge = { from, to, labels: [], priorities: [], unconditional: false, unconditionalPriority: null }
             edgeMap.set(key, edge)
           }
-          if (label === '') edge.unconditional = true
-          else if (edge.labels.indexOf(label) < 0) edge.labels.push(label)
+          if (label === '') {
+            edge.unconditional = true
+            edge.unconditionalPriority = priority
+          } else if (edge.labels.indexOf(label) < 0) {
+            edge.labels.push(label)
+            edge.priorities.push(priority)
+          }
         }
       }
 
       const transitions = []
       for (const edge of edgeMap.values()) {
-        transitions.push({ from: edge.from, to: edge.to, labels: edge.unconditional ? [] : edge.labels })
+        if (edge.unconditional) {
+          transitions.push({
+            from: edge.from, to: edge.to, labels: [],
+            unconditionalPriority: edge.unconditionalPriority === null ? undefined : edge.unconditionalPriority,
+          })
+        } else {
+          const entry = { from: edge.from, to: edge.to, labels: edge.labels }
+          if (edge.labels.length > 0) entry.labelPriorities = edge.priorities.slice(0, edge.labels.length)
+          transitions.push(entry)
+        }
       }
       for (const from of quietSelfLoops) {
         const hasOther = transitions.some(edge => edge.from === from)
         if (!hasOther) transitions.push({ from, to: from, labels: [] })
       }
+      normalizeTransitionPriorities(transitions)
 
       return {
         id: module.name + ':' + reg.stateVar,
@@ -1024,6 +1310,7 @@ window.__ModuleLoader__.load({
         resetSignal,
         resetCondition,
         resetState,
+        priorityResets,
         states: stateOrder.map(name => ({ name, encoding: params.has(name) ? params.get(name) : '' })),
         transitions,
         warnings: uniqueWarnings(warnings),
@@ -1048,7 +1335,9 @@ window.__ModuleLoader__.load({
           const caseNode = findStateCase(combinational, reg.stateVar, reg.nextVar)
           if (caseNode === null) continue
           covered.add(reg.stateVar)
-          const fsm = buildFsm(module, block, reg, caseNode, 'three', params, valueIndex)
+          const priorityOverrides = findClockedPriorityOverrides(block, reg.stateVar, reg.nextVar)
+            .concat(findPriorityOverrides(combinational, reg.nextVar, caseNode))
+          const fsm = buildFsm(module, block, reg, caseNode, 'three', params, valueIndex, priorityOverrides)
           if (fsm !== null) fsms.push(fsm)
         }
       }
@@ -1069,7 +1358,8 @@ window.__ModuleLoader__.load({
           const selector = selectorId(caseNode.sel)
           if (selector === null || covered.has(selector)) continue
           covered.add(selector)
-          const fsm = buildFsm(module, block, { stateVar: selector, nextVar: selector }, caseNode, 'two', params, valueIndex)
+          const priorityOverrides = findPriorityOverrides([block], selector, caseNode)
+          const fsm = buildFsm(module, block, { stateVar: selector, nextVar: selector }, caseNode, 'two', params, valueIndex, priorityOverrides)
           if (fsm !== null) fsms.push(fsm)
         }
       }
@@ -1320,28 +1610,33 @@ window.__ModuleLoader__.load({
     /** Wrap one transition label into short lines for the SVG chip. */
     function wrapLabel(text, maxLength) {
       if (text === '') return []
-      const parts = []
-      const pieces = String(text).split(' && ')
+      // Break on spaces and keep every character, including operators such as
+      // `&&` and `/`, so a wrapped condition still reads as the full condition.
+      const words = String(text).split(' ').filter(word => word !== '')
+      if (words.length === 0) return [String(text)]
+      const lines = []
       let current = ''
-      for (const piece of pieces) {
-        const candidate = current === '' ? piece : current + ' && ' + piece
-        if (candidate.length <= maxLength) { current = candidate; continue }
-        if (current !== '') parts.push(current)
-        current = piece
-        while (current.length > maxLength) {
-          parts.push(current.slice(0, maxLength - 1) + '…')
-          current = current.slice(maxLength - 1)
+      const flush = () => {
+        if (current !== '') {
+          lines.push(current)
+          current = ''
         }
       }
-      if (current !== '') parts.push(current)
-      return parts.length === 0 ? [String(text)] : parts
-    }
-
-    /** Keep edge chips readable: extra condition text stays in the state table
-     * and the tooltip instead of growing the chip without bound. */
-    function capLabelLines(lines, maxLines) {
-      if (lines.length <= maxLines) return lines
-      return lines.slice(0, maxLines - 1).concat(['…'])
+      for (let word of words) {
+        while (word.length > maxLength) {
+          flush()
+          lines.push(word.slice(0, maxLength))
+          word = word.slice(maxLength)
+        }
+        if (current === '') current = word
+        else if (current.length + 1 + word.length <= maxLength) current += ' ' + word
+        else {
+          flush()
+          current = word
+        }
+      }
+      flush()
+      return lines.length === 0 ? [String(text)] : lines
     }
 
     /** Median of a numeric list. */
@@ -1417,6 +1712,195 @@ window.__ModuleLoader__.load({
         return true
       }
       return clip(-dx, a.x - left) && clip(dx, right - a.x) && clip(-dy, a.y - top) && clip(dy, bottom - a.y)
+    }
+
+    /** True when two line segments cross or touch. */
+    function segmentsIntersectSegment(a, b, c, d) {
+      const cross = (p, q, r) => (q.x - p.x) * (r.y - p.y) - (q.y - p.y) * (r.x - p.x)
+      const epsilon = 0.01
+      const d1 = cross(c, d, a)
+      const d2 = cross(c, d, b)
+      const d3 = cross(a, b, c)
+      const d4 = cross(a, b, d)
+      if (((d1 > epsilon && d2 < -epsilon) || (d1 < -epsilon && d2 > epsilon))
+        && ((d3 > epsilon && d4 < -epsilon) || (d3 < -epsilon && d4 > epsilon))) return true
+      const onSegment = (p, q, r) => Math.min(p.x, q.x) - epsilon <= r.x
+        && r.x <= Math.max(p.x, q.x) + epsilon
+        && Math.min(p.y, q.y) - epsilon <= r.y
+        && r.y <= Math.max(p.y, q.y) + epsilon
+      if (Math.abs(d1) <= epsilon && onSegment(c, d, a)) return true
+      if (Math.abs(d2) <= epsilon && onSegment(c, d, b)) return true
+      if (Math.abs(d3) <= epsilon && onSegment(a, b, c)) return true
+      if (Math.abs(d4) <= epsilon && onSegment(a, b, d)) return true
+      return false
+    }
+
+    /** Merge duplicate / collinear points of an orthogonal polyline. */
+    function simplifyOrthogonal(points) {
+      const dedup = []
+      for (const point of points) {
+        const last = dedup[dedup.length - 1]
+        if (last === undefined || Math.abs(last.x - point.x) > 0.01 || Math.abs(last.y - point.y) > 0.01) {
+          dedup.push({ x: point.x, y: point.y })
+        }
+      }
+      const result = []
+      for (const point of dedup) {
+        while (result.length >= 2) {
+          const before = result[result.length - 2]
+          const middle = result[result.length - 1]
+          const sameX = Math.abs(before.x - middle.x) < 0.01 && Math.abs(middle.x - point.x) < 0.01
+          const sameY = Math.abs(before.y - middle.y) < 0.01 && Math.abs(middle.y - point.y) < 0.01
+          if (sameX || sameY) result.pop()
+          else break
+        }
+        result.push(point)
+      }
+      return result
+    }
+
+    /** Make a two-point route orthogonal. Rounded shapes must only turn 90°. */
+    function orthogonalTwoPoint(a, b, startAxis, endAxis) {
+      const dx = b.x - a.x
+      const dy = b.y - a.y
+      if (Math.abs(dx) < 0.01 || Math.abs(dy) < 0.01) return [a, b]
+      if (startAxis && endAxis && startAxis === endAxis) {
+        if (startAxis === 'h') {
+          const middleX = (a.x + b.x) / 2
+          return [a, { x: middleX, y: a.y }, { x: middleX, y: b.y }, b]
+        }
+        const middleY = (a.y + b.y) / 2
+        return [a, { x: a.x, y: middleY }, { x: b.x, y: middleY }, b]
+      }
+      let firstAxis = startAxis
+      if (firstAxis === undefined || firstAxis === null) {
+        if (endAxis === 'h') firstAxis = 'v'
+        else if (endAxis === 'v') firstAxis = 'h'
+        else firstAxis = Math.abs(dx) >= Math.abs(dy) ? 'h' : 'v'
+      }
+      if (firstAxis === 'h') return [a, { x: b.x, y: a.y }, b]
+      return [a, { x: a.x, y: b.y }, b]
+    }
+
+    /**
+     * Convert a polyline into an orthogonal one. Every corner becomes 90°.
+     * `startAxis` / `endAxis` are the exit axis ('h' or 'v') at each endpoint.
+     */
+    function orthogonalizePolyline(points, startAxis, endAxis) {
+      const cleaned = []
+      for (const point of points) {
+        const last = cleaned[cleaned.length - 1]
+        if (last === undefined || Math.abs(last.x - point.x) > 0.01 || Math.abs(last.y - point.y) > 0.01) {
+          cleaned.push({ x: point.x, y: point.y })
+        }
+      }
+      if (cleaned.length < 2) return cleaned
+      if (cleaned.length === 2) return orthogonalTwoPoint(cleaned[0], cleaned[1], startAxis, endAxis)
+      const result = [cleaned[0]]
+      const push = (point) => {
+        const last = result[result.length - 1]
+        if (Math.abs(last.x - point.x) > 0.01 || Math.abs(last.y - point.y) > 0.01) {
+          result.push({ x: point.x, y: point.y })
+        }
+      }
+      let lastAxis = null
+      for (let index = 1; index < cleaned.length; index += 1) {
+        const from = cleaned[index - 1]
+        const to = cleaned[index]
+        const dx = to.x - from.x
+        const dy = to.y - from.y
+        if (Math.abs(dx) < 0.01 && Math.abs(dy) < 0.01) continue
+        if (Math.abs(dx) < 0.01 || Math.abs(dy) < 0.01) {
+          push(to)
+          lastAxis = Math.abs(dx) < 0.01 ? 'v' : 'h'
+          continue
+        }
+        const startPref = index === 1 ? startAxis : null
+        const endPref = index === cleaned.length - 1 ? endAxis : null
+        if (startPref && endPref && startPref === endPref) {
+          if (startPref === 'h') {
+            const middleX = (from.x + to.x) / 2
+            push({ x: middleX, y: from.y })
+            push({ x: middleX, y: to.y })
+          } else {
+            const middleY = (from.y + to.y) / 2
+            push({ x: from.x, y: middleY })
+            push({ x: to.x, y: middleY })
+          }
+          push(to)
+          lastAxis = startPref
+          continue
+        }
+        let firstAxis = null
+        if (startPref) firstAxis = startPref
+        else if (endPref) firstAxis = endPref === 'h' ? 'v' : 'h'
+        else if (lastAxis) firstAxis = lastAxis === 'h' ? 'v' : 'h'
+        else firstAxis = Math.abs(dx) >= Math.abs(dy) ? 'h' : 'v'
+        if (firstAxis === 'h') {
+          push({ x: to.x, y: from.y })
+          push(to)
+          lastAxis = 'v'
+        } else {
+          push({ x: from.x, y: to.y })
+          push(to)
+          lastAxis = 'h'
+        }
+      }
+      return simplifyOrthogonal(result)
+    }
+
+    /** Dogleg route for a self loop: turn strictly 90° above the state. */
+    function orthogonalSelfPoints(points) {
+      if (points.length < 3) return points
+      const start = points[0]
+      const apex = points[1]
+      const end = points[2]
+      return simplifyOrthogonal([
+        start,
+        { x: start.x, y: apex.y },
+        { x: end.x, y: apex.y },
+        end,
+      ])
+    }
+
+    /** A slightly bowed control point for an explicitly curved two-point edge. */
+    function bowControlPoint(start, end, center, avoidNodes) {
+      const dx = end.x - start.x
+      const dy = end.y - start.y
+      const length = Math.hypot(dx, dy) || 1
+      const normal = { x: -dy / length, y: dx / length }
+      const middle = { x: (start.x + end.x) / 2, y: (start.y + end.y) / 2 }
+      const bow = Math.min(48, Math.max(14, length * 0.16))
+      const candidates = [1, -1].map((sign) => ({
+        x: middle.x + normal.x * sign * bow,
+        y: middle.y + normal.y * sign * bow,
+      }))
+      let pool = candidates
+      if (avoidNodes) {
+        const hits = (control) => {
+          const samples = []
+          for (let step = 0; step <= 12; step += 1) {
+            const ratio = step / 12
+            const inverse = 1 - ratio
+            samples.push({
+              x: inverse * inverse * start.x + 2 * inverse * ratio * control.x + ratio * ratio * end.x,
+              y: inverse * inverse * start.y + 2 * inverse * ratio * control.y + ratio * ratio * end.y,
+            })
+          }
+          for (const node of avoidNodes) {
+            if (samples.some(point => point.x > node.x - 6 && point.x < node.x + node.width + 6
+              && point.y > node.y - 6 && point.y < node.y + node.height + 6)) return true
+          }
+          return false
+        }
+        const free = candidates.filter(candidate => !hits(candidate))
+        if (free.length > 0) pool = free
+      }
+      if (center && pool.length === 2) {
+        const distances = pool.map((candidate) => Math.hypot(candidate.x - center.x, candidate.y - center.y))
+        return distances[0] >= distances[1] ? pool[0] : pool[1]
+      }
+      return pool[0]
     }
 
     /** Smooth the polyline through `points` with a Catmull-Rom spline. */
@@ -1519,16 +2003,60 @@ window.__ModuleLoader__.load({
       const edgeShapes = options === undefined || options === null || options.edgeShapes === undefined
         ? {}
         : options.edgeShapes
+      const guardLayouts = options === undefined || options === null || options.guardLayouts === undefined
+        ? {}
+        : options.guardLayouts
+      // Table row indexes are the single number system on the diagram. When
+      // callers do not pass an explicit numbering (pure layout/CLI usage),
+      // derive it from the FSM so labels always match the transition table.
+      const explicitNumbers = options !== undefined && options !== null
+        && (options.edgeNumbers !== undefined || options.fallbackNumbers !== undefined)
+      const computedNumbering = explicitNumbers ? null : buildConditionNumbering(fsm)
+      const edgeNumbers = options === undefined || options === null || options.edgeNumbers === undefined
+        ? (computedNumbering === null ? {} : computedNumbering.edgeNumbers)
+        : options.edgeNumbers
+      const fallbackNumbers = options === undefined || options === null || options.fallbackNumbers === undefined
+        ? (computedNumbering === null ? {} : computedNumbering.fallbackNumbers)
+        : options.fallbackNumbers
+      const hiddenEdges = options === undefined || options === null || options.hiddenEdges === undefined
+        ? []
+        : options.hiddenEdges
+      const hiddenEdgeSet = new Set(Array.isArray(hiddenEdges) ? hiddenEdges : [])
+      const layoutStyle = options !== undefined && options !== null && options.layoutStyle === 'star'
+        ? 'star'
+        : 'layered'
+      const starMode = layoutStyle === 'star'
       const names = fsm.states.map(state => state.name)
       if (names.length === 0) {
-        return { width: 240, height: 120, nodes: [], edges: [], resetNode: null }
+        return { width: 240, height: 120, nodes: [], edges: [], resetNode: null, resetNodes: [] }
       }
       const indexOf = new Map()
       names.forEach((name, position) => indexOf.set(name, position))
+      // Reset arrows represent both the clocked reset/initial state and any
+      // top-level priority override (for example `if (a) next = RUN; else
+      // case (...)`) that shares the reset's priority.
+      const resetStateNames = []
+      if (fsm.resetState !== null && fsm.resetState !== undefined && indexOf.has(fsm.resetState)) {
+        resetStateNames.push(fsm.resetState)
+      }
+      for (const guard of Array.isArray(fsm.priorityResets) ? fsm.priorityResets : []) {
+        if (guard === null || guard === undefined || typeof guard.state !== 'string') continue
+        if (indexOf.has(guard.state) && resetStateNames.indexOf(guard.state) < 0) resetStateNames.push(guard.state)
+      }
+      const resetStateSet = new Set(resetStateNames)
       const rawEdges = []
       for (const transition of fsm.transitions) {
         if (!indexOf.has(transition.from) || !indexOf.has(transition.to)) continue
-        rawEdges.push({ from: transition.from, to: transition.to, labels: transition.labels })
+        const edgeKey = transitionKey(transition.from, transition.to)
+        if (hiddenEdgeSet.has(edgeKey)) continue
+        rawEdges.push({
+          from: transition.from,
+          to: transition.to,
+          labels: edgeDisplayLabels(transition, {
+            numbers: edgeNumbers[edgeKey],
+            fallback: fallbackNumbers[edgeKey],
+          }),
+        })
       }
       const selfEdges = rawEdges.filter(edge => edge.from === edge.to)
       const edges = rawEdges.filter(edge => edge.from !== edge.to)
@@ -1538,6 +2066,7 @@ window.__ModuleLoader__.load({
       edges.forEach((edge, edgeIndex) => outgoing.get(edge.from).push(edgeIndex))
       const roots = []
       if (fsm.resetState !== null && indexOf.has(fsm.resetState)) roots.push(fsm.resetState)
+      else if (resetStateNames.length > 0) roots.push(...resetStateNames)
       else {
         for (const name of names) {
           if (!edges.some(edge => edge.to === name)) roots.push(name)
@@ -1607,7 +2136,7 @@ window.__ModuleLoader__.load({
         const node = {
           id: name, kind: 'state', name: nameText, displayName, encoding,
           width, height: nodeHeight, halfWidth: width / 2, rank: rank.get(name),
-          order, cx: 0, cy: 0, reset: fsm.resetState === name,
+          order, cx: 0, cy: 0, reset: resetStateSet.has(name),
         }
         nodes.set(name, node)
         layers[node.rank].push(node)
@@ -1617,101 +2146,155 @@ window.__ModuleLoader__.load({
       // so no edge ever cuts through a state box.
       const dummyChains = new Map()
 
-      // --- ordering: barycenter sweeps over chain segments -----------------
-      const chainSegments = []
-      edges.forEach((edge, edgeIndex) => {
-        if (backEdges.has(edgeIndex)) return
-        if (rank.get(edge.to) - rank.get(edge.from) > 4) return
-        const chain = [edge.from].concat(dummyChains.get(edgeIndex) || []).concat([edge.to])
-        for (let position = 0; position < chain.length - 1; position += 1) {
-          chainSegments.push([chain[position], chain[position + 1]])
+      if (starMode) {
+        // --- star-system layout: highest-degree state at the center, the rest
+        // on concentric rings, farther out as their degree decreases. The
+        // reset arrow does not contribute to the connection count.
+        const degree = new Map(names.map(name => [name, 0]))
+        const addDegree = (name, amount) => degree.set(name, (degree.get(name) || 0) + amount)
+        for (const edge of rawEdges) {
+          addDegree(edge.from, 1)
+          if (edge.from !== edge.to) addDegree(edge.to, 1)
         }
-      })
-      const neighbors = new Map()
-      const addNeighbor = (left, right) => {
-        if (!neighbors.has(left)) neighbors.set(left, [])
-        neighbors.get(left).push(right)
-      }
-      for (const [left, right] of chainSegments) { addNeighbor(left, right); addNeighbor(right, left) }
-      const normalizedPosition = new Map()
-      const reindexLayers = () => {
-        for (const layer of layers) {
-          const last = Math.max(1, layer.length - 1)
-          layer.forEach((node, position) => {
-            node.order = position
-            normalizedPosition.set(node.id, position / last)
-          })
-        }
-      }
-      reindexLayers()
-      for (let pass = 0; pass < 8; pass += 1) {
-        const indices = []
-        for (let layerIndex = 0; layerIndex <= maxRank; layerIndex += 1) indices.push(layerIndex)
-        if (pass % 2 === 1) indices.reverse()
-        for (const layerIndex of indices) {
-          const layer = layers[layerIndex]
-          if (layer.length < 2) continue
-          const scored = layer.map(node => {
-            const refs = (neighbors.get(node.id) || [])
-              .map(id => normalizedPosition.get(id))
-              .filter(value => value !== undefined)
-            return {
-              node,
-              score: refs.length === 0 ? normalizedPosition.get(node.id) : median(refs),
-            }
-          })
-          scored.sort((left, right) => left.score - right.score || left.node.order - right.node.order)
-          layers[layerIndex] = scored.map(entry => entry.node)
-          reindexLayers()
-        }
-      }
-
-      // --- x coordinates: median alignment with per-layer separation -------
-      const gapBetween = (left, right) => (left.kind === 'dummy' || right.kind === 'dummy' ? dummyGap : nodeGap)
-        + left.halfWidth + right.halfWidth
-      for (const layer of layers) {
-        let cursor = 0
-        layer.forEach((node, position) => {
-          if (position === 0) node.cx = node.halfWidth
-          else node.cx = cursor + node.halfWidth
-          cursor = node.cx + node.halfWidth
+        const ordered = names.slice().sort((left, right) => {
+          const score = (degree.get(right) || 0) - (degree.get(left) || 0)
+          if (score !== 0) return score
+          const leftReset = resetStateSet.has(left) ? 1 : 0
+          const rightReset = resetStateSet.has(right) ? 1 : 0
+          if (leftReset !== rightReset) return rightReset - leftReset
+          return indexOf.get(left) - indexOf.get(right)
         })
-      }
-      for (let iteration = 0; iteration < 20; iteration += 1) {
-        const indices = []
-        for (let layerIndex = 0; layerIndex <= maxRank; layerIndex += 1) indices.push(layerIndex)
-        if (iteration % 2 === 1) indices.reverse()
-        for (const layerIndex of indices) {
-          const layer = layers[layerIndex]
-          if (layer.length === 0) continue
-          const targets = layer.map(node => {
-            const refs = (neighbors.get(node.id) || [])
-              .map(id => nodes.get(id))
-              .filter(other => other !== undefined)
-              .map(other => other.cx)
-            return refs.length === 0 ? node.cx : median(refs)
-          })
-          for (let position = 0; position < layer.length; position += 1) {
-            const node = layer[position]
-            const minimum = position === 0 ? -Infinity : layer[position - 1].cx + gapBetween(layer[position - 1], node)
-            node.cx = Math.max(targets[position], minimum)
+        const centerNode = nodes.get(ordered[0])
+        centerNode.cx = 0
+        centerNode.cy = 0
+        const groups = []
+        for (const name of ordered.slice(1)) {
+          const deg = degree.get(name) || 0
+          let group = groups.find(entry => entry.degree === deg)
+          if (group === undefined) {
+            group = { degree: deg, nodes: [] }
+            groups.push(group)
           }
-          for (let position = layer.length - 1; position >= 0; position -= 1) {
-            const node = layer[position]
-            const maximum = position === layer.length - 1
-              ? Infinity
-              : layer[position + 1].cx - gapBetween(node, layer[position + 1])
-            node.cx = Math.min(node.cx, maximum)
-          }
+          group.nodes.push(nodes.get(name))
         }
-      }
-      for (const node of nodes.values()) {
-        node.cy = topMargin + node.rank * (nodeHeight + verticalGap) + nodeHeight / 2
-      }
-      for (const node of nodes.values()) {
-        if (node.kind === 'state') {
+        let previousRadius = 0
+        groups.forEach((group, groupIndex) => {
+          const maxWidth = Math.max(...group.nodes.map(node => node.width))
+          const spacingRadius = (group.nodes.length * (maxWidth + 120)) / (2 * Math.PI)
+          const base = groupIndex === 0 ? 320 : previousRadius + 280
+          const radius = Math.max(base, spacingRadius)
+          const phase = -Math.PI / 2 + groupIndex * (Math.PI / 7)
+          group.nodes.forEach((node, position) => {
+            const angle = group.nodes.length === 1
+              ? phase
+              : phase + (2 * Math.PI * position) / group.nodes.length
+            node.cx = Math.cos(angle) * radius
+            node.cy = Math.sin(angle) * radius
+          })
+          previousRadius = radius
+        })
+        for (const node of nodes.values()) {
+          if (node.kind !== 'state') continue
           node.x = node.cx - node.width / 2
           node.y = node.cy - node.height / 2
+        }
+      } else {
+        // --- ordering: barycenter sweeps over chain segments -----------------
+        const chainSegments = []
+        edges.forEach((edge, edgeIndex) => {
+          if (backEdges.has(edgeIndex)) return
+          if (rank.get(edge.to) - rank.get(edge.from) > 4) return
+          const chain = [edge.from].concat(dummyChains.get(edgeIndex) || []).concat([edge.to])
+          for (let position = 0; position < chain.length - 1; position += 1) {
+            chainSegments.push([chain[position], chain[position + 1]])
+          }
+        })
+        const neighbors = new Map()
+        const addNeighbor = (left, right) => {
+          if (!neighbors.has(left)) neighbors.set(left, [])
+          neighbors.get(left).push(right)
+        }
+        for (const [left, right] of chainSegments) { addNeighbor(left, right); addNeighbor(right, left) }
+        const normalizedPosition = new Map()
+        const reindexLayers = () => {
+          for (const layer of layers) {
+            const last = Math.max(1, layer.length - 1)
+            layer.forEach((node, position) => {
+              node.order = position
+              normalizedPosition.set(node.id, position / last)
+            })
+          }
+        }
+        reindexLayers()
+        for (let pass = 0; pass < 8; pass += 1) {
+          const indices = []
+          for (let layerIndex = 0; layerIndex <= maxRank; layerIndex += 1) indices.push(layerIndex)
+          if (pass % 2 === 1) indices.reverse()
+          for (const layerIndex of indices) {
+            const layer = layers[layerIndex]
+            if (layer.length < 2) continue
+            const scored = layer.map(node => {
+              const refs = (neighbors.get(node.id) || [])
+                .map(id => normalizedPosition.get(id))
+                .filter(value => value !== undefined)
+              return {
+                node,
+                score: refs.length === 0 ? normalizedPosition.get(node.id) : median(refs),
+              }
+            })
+            scored.sort((left, right) => left.score - right.score || left.node.order - right.node.order)
+            layers[layerIndex] = scored.map(entry => entry.node)
+            reindexLayers()
+          }
+        }
+
+        // --- x coordinates: median alignment with per-layer separation -------
+        const gapBetween = (left, right) => (left.kind === 'dummy' || right.kind === 'dummy' ? dummyGap : nodeGap)
+          + left.halfWidth + right.halfWidth
+        for (const layer of layers) {
+          let cursor = 0
+          layer.forEach((node, position) => {
+            if (position === 0) node.cx = node.halfWidth
+            else node.cx = cursor + node.halfWidth
+            cursor = node.cx + node.halfWidth
+          })
+        }
+        for (let iteration = 0; iteration < 20; iteration += 1) {
+          const indices = []
+          for (let layerIndex = 0; layerIndex <= maxRank; layerIndex += 1) indices.push(layerIndex)
+          if (iteration % 2 === 1) indices.reverse()
+          for (const layerIndex of indices) {
+            const layer = layers[layerIndex]
+            if (layer.length === 0) continue
+            const targets = layer.map(node => {
+              const refs = (neighbors.get(node.id) || [])
+                .map(id => nodes.get(id))
+                .filter(other => other !== undefined)
+                .map(other => other.cx)
+              return refs.length === 0 ? node.cx : median(refs)
+            })
+            for (let position = 0; position < layer.length; position += 1) {
+              const node = layer[position]
+              const minimum = position === 0 ? -Infinity : layer[position - 1].cx + gapBetween(layer[position - 1], node)
+              node.cx = Math.max(targets[position], minimum)
+            }
+            for (let position = layer.length - 1; position >= 0; position -= 1) {
+              const node = layer[position]
+              const maximum = position === layer.length - 1
+                ? Infinity
+                : layer[position + 1].cx - gapBetween(node, layer[position + 1])
+              node.cx = Math.min(node.cx, maximum)
+            }
+          }
+        }
+        for (const node of nodes.values()) {
+          node.cy = topMargin + node.rank * (nodeHeight + verticalGap) + nodeHeight / 2
+        }
+        for (const node of nodes.values()) {
+          if (node.kind === 'state') {
+            node.x = node.cx - node.width / 2
+            node.y = node.cy - node.height / 2
+          }
         }
       }
       // Manual state positions are applied before routing, so every edge end
@@ -1730,7 +2313,10 @@ window.__ModuleLoader__.load({
       const realNodes = names.map(name => nodes.get(name))
       const minNodeLeft = Math.min(...realNodes.map(node => node.x))
       const maxNodeRight = Math.max(...realNodes.map(node => node.x + node.width))
+      const minNodeTop = Math.min(...realNodes.map(node => node.y))
+      const maxNodeBottom = Math.max(...realNodes.map(node => node.y + node.height))
       const graphCenter = (minNodeLeft + maxNodeRight) / 2
+      const graphCenterPoint = { x: graphCenter, y: (minNodeTop + maxNodeBottom) / 2 }
       const nodeRects = realNodes.map(node => ({ x: node.x, y: node.y, width: node.width, height: node.height }))
       const labelRects = []
       const annotated = []
@@ -1787,14 +2373,65 @@ window.__ModuleLoader__.load({
           if (bucket === undefined) continue
           for (const segment of bucket) nearby.add(segment)
         }
+        const numberedOwner = owner !== null && owner !== undefined && owner.box !== null
+          && owner.box !== undefined && owner.box.numbered === true
         for (const segment of nearby) {
-          if (segment.owner === owner) continue
+          if (segment.owner === owner) {
+            // Number chips sit on their line; text chips must stay beside it.
+            if (!numberedOwner && segmentsIntersectRect(segment.a, segment.b, rect, 6)) count += 1
+            continue
+          }
           if (segmentsIntersectRect(segment.a, segment.b, rect, 6)) count += 1
+        }
+        // The label must stay adjacent to its own line: no other line may sit
+        // between the chip and the edge it belongs to. Candidates that already
+        // collide elsewhere are rejected anyway, so skip this extra test.
+        if (count === 0 && owner !== null && owner !== undefined && Array.isArray(owner.route) && owner.route.length >= 2) {
+          const center = { x: rect.x + rect.width / 2, y: rect.y + rect.height / 2 }
+          const projection = projectOnPolyline(owner.route, center)
+          if (projection !== null && projection.distance > 1) {
+            const target = projection.point
+            const bridgeEnd = (() => {
+              const dx = target.x - center.x
+              const dy = target.y - center.y
+              const length = Math.hypot(dx, dy) || 1
+              const trim = Math.min(6, length * 0.5)
+              return { x: target.x - dx / length * trim, y: target.y - dy / length * trim }
+            })()
+            const bridge = {
+              x: Math.min(center.x, target.x) - 4,
+              y: Math.min(center.y, target.y) - 4,
+              width: Math.abs(center.x - target.x) + 8,
+              height: Math.abs(center.y - target.y) + 8,
+            }
+            const blockers = new Set()
+            for (const key of cellsFor(bridge)) {
+              const bucket = segmentGrid.get(key)
+              if (bucket === undefined) continue
+              for (const segment of bucket) blockers.add(segment)
+            }
+            for (const segment of blockers) {
+              if (segment.owner === owner) continue
+              if (segmentsIntersectSegment(center, bridgeEnd, segment.a, segment.b)) {
+                count += 1
+                break
+              }
+            }
+          }
         }
         return count
       }
       for (const rect of nodeRects) insertOccupied({ x: rect.x - 6, y: rect.y - 6, width: rect.width + 12, height: rect.height + 12 })
       let backSequence = 0
+      // Back/long routes are spread over both outside channels instead of
+      // all taking the same side when the states share one column.
+      let channelRightCount = 0
+      let channelLeftCount = 0
+      const chooseChannelSide = (source, target) => {
+        const naturalRight = (source.cx + target.cx) / 2 >= graphCenter
+        if (naturalRight) return channelRightCount <= channelLeftCount
+        return channelLeftCount <= channelRightCount
+      }
 
       const numberedEdge = (edge) => labelModes[transitionKey(edge.from, edge.to)] === 'number'
       const routeOffsetFor = (edge) => {
@@ -1818,15 +2455,33 @@ window.__ModuleLoader__.load({
           : { x: point.x + offset.x, y: point.y + offset.y }))
       }
       const labelBox = (edge) => {
+        const key = transitionKey(edge.from, edge.to)
         const text = edge.labels.length === 0 ? '' : edge.labels.join(' / ')
-        if (text === '') return null
         if (numberedEdge(edge)) {
-          const display = edge.labels
-            .map(label => (numberMap[label] === undefined ? label : String(numberMap[label])))
-            .join(' / ')
-          return { text, lines: [display], width: estimateTextWidth(display, 11) + 12, height: 20, numbered: true }
+          let display = ''
+          const numbers = edgeNumbers[key]
+          if (Array.isArray(numbers)) {
+            const parts = []
+            for (const number of numbers) if (number !== undefined) parts.push(String(number))
+            display = parts.join(' / ')
+          }
+          if (display === '' && fallbackNumbers[key] !== undefined) display = String(fallbackNumbers[key])
+          if (display === '' && text !== '') {
+            display = edge.labels
+              .map(label => (numberMap[label] === undefined ? label : String(numberMap[label])))
+              .join(' / ')
+          }
+          if (display === '') return null
+          return {
+            text: text === '' ? display : text,
+            lines: [display],
+            width: estimateTextWidth(display, 11) + 12,
+            height: 20,
+            numbered: true,
+          }
         }
-        const lines = capLabelLines(wrapLabel(text, 26), 5)
+        if (text === '') return null
+        const lines = wrapLabel(text, 20)
         const width = Math.max(...lines.map(line => estimateTextWidth(line, 11))) + 12
         return { text, lines, width, height: lines.length * 14 + 6 }
       }
@@ -1840,42 +2495,55 @@ window.__ModuleLoader__.load({
         const candidates = []
         if (box === null) return candidates
         // A numbered label sits directly on the edge (the chip masks the line
-        // behind it); text labels are pushed beside the edge.
-        const fractions = onLine ? [0.5, 0.4, 0.6, 0.3, 0.7, 0.2, 0.8] : [0.5, 0.34, 0.66, 0.22, 0.78, 0.12, 0.88]
-        const offsets = onLine ? [0, 13, -13] : [18, -18, 34, -34, 52, -52, 74, -74]
+        // behind it); text labels are pushed beside the edge by the label's
+        // own half-size so long condition text never covers its line.
+        const fractions = onLine
+          ? [0.5, 0.4, 0.6, 0.3, 0.7, 0.2, 0.8]
+          : [0.5, 0.32, 0.68, 0.2, 0.8, 0.1, 0.9]
+        const basePoints = []
         if (points.length === 2) {
           const normal = perpendicular(points[0], points[1])
-          const basePoints = fractions.map((fraction) => ({
-            x: points[0].x + (points[1].x - points[0].x) * fraction,
-            y: points[0].y + (points[1].y - points[0].y) * fraction,
-          }))
-          // Embedded numbers go on the line first; text labels only sit beside it.
-          if (onLine) for (const base of basePoints) candidates.push(base)
-          for (const offset of offsets) {
-            if (offset === 0) continue
+          for (const fraction of fractions) {
+            basePoints.push({
+              x: points[0].x + (points[1].x - points[0].x) * fraction,
+              y: points[0].y + (points[1].y - points[0].y) * fraction,
+              normal,
+            })
+          }
+        } else {
+          for (let position = 0; position < points.length - 1; position += 1) {
+            const from = points[position]
+            const to = points[position + 1]
+            const normal = perpendicular(from, to)
+            for (const fraction of onLine ? [0.5, 0.3, 0.7] : [0.5, 0.25, 0.75]) {
+              basePoints.push({
+                x: from.x + (to.x - from.x) * fraction,
+                y: from.y + (to.y - from.y) * fraction,
+                normal,
+              })
+            }
+          }
+        }
+        if (onLine) {
+          for (const base of basePoints) candidates.push({ x: base.x, y: base.y })
+          for (const offset of [13, -13]) {
             for (const base of basePoints) {
-              candidates.push({ x: base.x + normal.x * offset, y: base.y + normal.y * offset })
+              candidates.push({ x: base.x + base.normal.x * offset, y: base.y + base.normal.y * offset })
             }
           }
           return candidates
         }
-        const basePoints = []
-        for (let position = 0; position < points.length - 1; position += 1) {
-          const from = points[position]
-          const to = points[position + 1]
-          for (const fraction of [0.5, 0.28, 0.72, 0.16, 0.84]) {
-            basePoints.push({
-              x: from.x + (to.x - from.x) * fraction,
-              y: from.y + (to.y - from.y) * fraction,
-              normal: perpendicular(from, to),
-            })
-          }
-        }
-        if (onLine) for (const base of basePoints) candidates.push({ x: base.x, y: base.y })
-        for (const offset of offsets) {
-          if (offset === 0) continue
-          for (const base of basePoints) {
-            candidates.push({ x: base.x + base.normal.x * offset, y: base.y + base.normal.y * offset })
+        for (const extra of [0, 16, 36, 64, 100, 145, 200]) {
+          for (const sign of [1, -1]) {
+            for (const base of basePoints) {
+              const clearance = Math.abs(base.normal.x) * box.width / 2
+                + Math.abs(base.normal.y) * box.height / 2 + 8
+              const distance = clearance + extra
+              candidates.push({
+                x: base.x + base.normal.x * sign * distance,
+                y: base.y + base.normal.y * sign * distance,
+              })
+            }
           }
         }
         return candidates
@@ -1924,7 +2592,178 @@ window.__ModuleLoader__.load({
       const resolvedShapeFor = (edge, kind) => {
         const shape = edgeShapes[transitionKey(edge.from, edge.to)]
         if (shape === 'curve' || shape === 'straight' || shape === 'rounded') return shape
+        if (kind === 'radial') return 'straight'
         return kind === 'forward' || kind === 'self' ? 'curve' : 'rounded'
+      }
+
+      const anchorAxisFor = (node, point) => {
+        const distances = [
+          { axis: 'v', distance: Math.abs(point.y - node.y) },
+          { axis: 'v', distance: Math.abs(point.y - (node.y + node.height)) },
+          { axis: 'h', distance: Math.abs(point.x - node.x) },
+          { axis: 'h', distance: Math.abs(point.x - (node.x + node.width)) },
+        ]
+        distances.sort((left, right) => left.distance - right.distance)
+        return distances[0].axis
+      }
+
+      const anchorSideFor = (node, point) => {
+        const distances = [
+          { side: 'top', distance: Math.abs(point.y - node.y) },
+          { side: 'bottom', distance: Math.abs(point.y - (node.y + node.height)) },
+          { side: 'left', distance: Math.abs(point.x - node.x) },
+          { side: 'right', distance: Math.abs(point.x - (node.x + node.width)) },
+        ]
+        distances.sort((left, right) => left.distance - right.distance)
+        return distances[0].side
+      }
+
+      const starRouteBlocked = (points, excludeIds) => {
+        for (const node of realNodes) {
+          if (excludeIds.indexOf(node.id) >= 0) continue
+          const rect = { x: node.x - 6, y: node.y - 6, width: node.width + 12, height: node.height + 12 }
+          for (let index = 0; index < points.length - 1; index += 1) {
+            if (segmentsIntersectRect(points[index], points[index + 1], rect, 0)) return true
+          }
+        }
+        return false
+      }
+
+      // Star edges join boxes directly; when a box sits on that line, try a
+      // bent route around it instead of drawing through the state.
+      const planStarRoute = (edge, source, target, anchors) => {
+        const connection = connectionOverride(edge)
+        const start = anchors !== undefined && anchors !== null && anchors.start !== undefined
+          ? anchors.start
+          : (connection !== null && connection.fromAngle !== undefined
+            ? boxAnchorAtAngle(source, connection.fromAngle)
+            : boxAnchor(source, { x: target.cx, y: target.cy }))
+        const end = anchors !== undefined && anchors !== null && anchors.end !== undefined
+          ? anchors.end
+          : (connection !== null && connection.toAngle !== undefined
+            ? boxAnchorAtAngle(target, connection.toAngle)
+            : boxAnchor(target, { x: source.cx, y: source.cy }))
+        const excludeIds = [source.id, target.id]
+        if (!starRouteBlocked([start, end], excludeIds)) return { start, end, via: null }
+        const dx = end.x - start.x
+        const dy = end.y - start.y
+        const length = Math.hypot(dx, dy) || 1
+        const normal = { x: -dy / length, y: dx / length }
+        const middle = { x: (start.x + end.x) / 2, y: (start.y + end.y) / 2 }
+        for (const step of [320, 440, 580, 740, 920]) {
+          for (const sign of [1, -1]) {
+            const via = { x: middle.x + normal.x * sign * step, y: middle.y + normal.y * sign * step }
+            if (!starRouteBlocked([start, via, end], excludeIds)) return { start, end, via }
+          }
+        }
+        return { start, end, via: null }
+      }
+
+      const polylineHitsOwnBoxes = (points, source, target) => {
+        for (const node of [source, target]) {
+          for (let index = 0; index < points.length - 1; index += 1) {
+            const from = points[index]
+            const to = points[index + 1]
+            for (const ratio of [0.15, 0.35, 0.5, 0.65, 0.85]) {
+              const x = from.x + (to.x - from.x) * ratio
+              const y = from.y + (to.y - from.y) * ratio
+              if (x > node.x + 1 && x < node.x + node.width - 1
+                && y > node.y + 1 && y < node.y + node.height - 1) return true
+            }
+          }
+        }
+        return false
+      }
+
+      // Rebuild a route from explicitly moved connection points. Candidates
+      // are ranked by their bend count after applying the requested edge
+      // shape, and any candidate crossing another state or its own endpoint
+      // boxes is discarded. This is what turns a dragged endpoint into a
+      // fresh minimal-bend route (or the base for a fresh smooth curve).
+      const customConnectionRoute = (edge, kind, source, target, start, end) => {
+        if (start === undefined || end === undefined) return null
+        const startSide = anchorSideFor(source, start)
+        const endSide = anchorSideFor(target, end)
+        const startAxis = anchorAxisFor(source, start)
+        const endAxis = anchorAxisFor(target, end)
+        const shape = resolvedShapeFor(edge, kind)
+        const outward = (side) => {
+          if (side === 'top') return { x: 0, y: -1 }
+          if (side === 'bottom') return { x: 0, y: 1 }
+          if (side === 'left') return { x: -1, y: 0 }
+          return { x: 1, y: 0 }
+        }
+        const startOut = outward(startSide)
+        const endOut = outward(endSide)
+        const raw = []
+        raw.push([start, end])
+        const cornerA = { x: end.x, y: start.y }
+        const cornerB = { x: start.x, y: end.y }
+        if (Math.abs(cornerA.x - start.x) > 0.01 && Math.abs(cornerA.y - end.y) > 0.01) raw.push([start, cornerA, end])
+        if (Math.abs(cornerB.x - end.x) > 0.01 && Math.abs(cornerB.y - start.y) > 0.01) raw.push([start, cornerB, end])
+        raw.push(orthogonalizePolyline([start, end], startAxis, endAxis))
+        if (startAxis === 'h' && endAxis === 'h' && startOut.x === endOut.x) {
+          const channelX = startOut.x > 0 ? maxNodeRight + 40 : minNodeLeft - 40
+          raw.push([start, { x: channelX, y: start.y }, { x: channelX, y: end.y }, end])
+        }
+        if (startAxis === 'v' && endAxis === 'v' && startOut.y === endOut.y) {
+          const laneY = startOut.y > 0 ? maxNodeBottom + 40 : minNodeTop - 40
+          raw.push([start, { x: start.x, y: laneY }, { x: end.x, y: laneY }, end])
+        }
+        const rightChannel = maxNodeRight + 40
+        const leftChannel = minNodeLeft - 40
+        const topLane = minNodeTop - 40
+        const bottomLane = maxNodeBottom + 40
+        const startChannel = startOut.x > 0 ? rightChannel : leftChannel
+        const endChannel = endOut.x > 0 ? rightChannel : leftChannel
+        const startLane = startOut.y > 0 ? bottomLane : topLane
+        const endLane = endOut.y > 0 ? bottomLane : topLane
+        if (startOut.x !== 0 && endOut.x !== 0 && startOut.x === -endOut.x) {
+          // The two anchors face away from each other: go around the outside
+          // above or below the graph rather than crossing through the boxes.
+          for (const laneY of [topLane, bottomLane]) {
+            raw.push([start, { x: startChannel, y: start.y }, { x: startChannel, y: laneY },
+              { x: endChannel, y: laneY }, { x: endChannel, y: end.y }, end])
+          }
+        } else if (startOut.y !== 0 && endOut.y !== 0 && startOut.y === -endOut.y) {
+          for (const sideX of [rightChannel, leftChannel]) {
+            raw.push([start, { x: start.x, y: startLane }, { x: sideX, y: startLane },
+              { x: sideX, y: endLane }, { x: end.x, y: endLane }, end])
+          }
+        } else if (startOut.y === 0 && endOut.x === 0) {
+          raw.push([start, { x: startChannel, y: start.y }, { x: startChannel, y: endLane },
+            { x: end.x, y: endLane }, end])
+        } else if (startOut.x === 0 && endOut.y === 0) {
+          raw.push([start, { x: start.x, y: startLane }, { x: endChannel, y: startLane },
+            { x: endChannel, y: end.y }, end])
+        }
+        // Universal escape routes: step just outside each endpoint box along
+        // its normal, then travel through an outside side channel or an outer
+        // lane. These handle endpoints on top/bottom sides that have other
+        // states beneath/above them, where a local dogleg would be blocked.
+        const escape = 24
+        const startEscape = { x: start.x + startOut.x * escape, y: start.y + startOut.y * escape }
+        const endEscape = { x: end.x + endOut.x * escape, y: end.y + endOut.y * escape }
+        for (const sideX of [rightChannel, leftChannel]) {
+          raw.push([start, startEscape, { x: sideX, y: startEscape.y },
+            { x: sideX, y: endEscape.y }, endEscape, end])
+        }
+        for (const laneY of [topLane, bottomLane]) {
+          raw.push([start, startEscape, { x: startEscape.x, y: laneY },
+            { x: endEscape.x, y: laneY }, endEscape, end])
+        }
+        const evaluated = []
+        for (const candidate of raw) {
+          const points = shape === 'rounded'
+            ? orthogonalizePolyline(candidate, startAxis, endAxis)
+            : candidate
+          if (starRouteBlocked(points, [source.id, target.id])) continue
+          if (polylineHitsOwnBoxes(points, source, target)) continue
+          evaluated.push({ points, bends: points.length - 1 })
+        }
+        if (evaluated.length === 0) return null
+        evaluated.sort((left, right) => left.bends - right.bends)
+        return evaluated[0].points
       }
 
       // Self loops draw above their state.
@@ -1973,6 +2812,7 @@ window.__ModuleLoader__.load({
         }
         annotated.push({
           edge, kind: 'self', points: [start, apex, end], labelPoints: curvePoints,
+          startAxis: anchorAxisFor(node, start), endAxis: anchorAxisFor(node, end),
           arrowDirection: { x: end.x - apex.x, y: end.y - apex.y },
           box, candidates, customPlacement: labelPlacementFor(edge), labelCenter: null,
         })
@@ -2013,6 +2853,23 @@ window.__ModuleLoader__.load({
         let sideRight = preferredRight
         let points = null
         let channelIndices = [1, 2]
+        // When a connection point was moved, rebuild the route from the new
+        // anchors with the fewest possible 90-degree bends. If that would cut
+        // through a state box, fall back to the channel route below.
+        if (customFrom || customTo) {
+          const defaultStart = kind === 'long'
+            ? { x: source.cx, y: source.y + source.height }
+            : { x: source.cx, y: source.y }
+          const defaultEnd = kind === 'long'
+            ? { x: target.cx, y: target.y }
+            : { x: target.cx, y: target.y + target.height }
+          const start = customFrom ? boxAnchorAtAngle(source, connection.fromAngle) : defaultStart
+          const end = customTo ? boxAnchorAtAngle(target, connection.toAngle) : defaultEnd
+          const routed = customConnectionRoute(edge, kind, source, target, start, end)
+          if (routed !== null) {
+            return { sideRight, points: routed, channelIndices: [], mode: 'minimal' }
+          }
+        }
         if (!customFrom && !customTo) {
           for (const right of [preferredRight, !preferredRight]) {
             const candidateX = channelXFor(right)
@@ -2081,22 +2938,45 @@ window.__ModuleLoader__.load({
         const source = nodes.get(edge.from)
         const target = nodes.get(edge.to)
         const box = labelBox(edge)
+        if (starMode) {
+          const plan = planStarRoute(edge, source, target)
+          const raw = plan.via === null
+            ? [plan.start, plan.end]
+            : [plan.start, plan.via, plan.end]
+          let basePoints = raw
+          if (connectionOverride(edge) !== null) {
+            const routed = customConnectionRoute(edge, 'radial', source, target, plan.start, plan.end)
+            if (routed !== null) basePoints = routed
+          }
+          const points = shiftMiddle(basePoints, routeOffsetFor(edge))
+          annotated.push({
+            edge, kind: 'radial', points,
+            startAxis: anchorAxisFor(source, points[0]),
+            endAxis: anchorAxisFor(target, points[points.length - 1]),
+            box, customPlacement: labelPlacementFor(edge), labelCenter: null,
+          })
+          return
+        }
         const rankDelta = rank.get(edge.to) - rank.get(edge.from)
         if (!backEdges.has(edgeIndex) && rankDelta > 1) {
           // Long forward edges are routed around the outside instead of
           // through intermediate node rows, so dense state machines stay fast
           // to lay out and no edge crosses a state box.
-          const preferredRight = (source.cx + target.cx) / 2 >= graphCenter
+          const preferredRight = chooseChannelSide(source, target)
           backSequence += 1
           const sequence = backSequence
           const channelXFor = (right) => (right
             ? maxNodeRight + 40 + sequence * 15
             : minNodeLeft - 40 - sequence * 15)
           const plan = planSideRoute(edge, source, target, 'long', preferredRight, channelXFor, sequence)
+          if (plan.mode !== 'minimal') {
+            if (plan.sideRight) channelRightCount += 1
+            else channelLeftCount += 1
+          }
           const sideRight = plan.sideRight
           const points = shiftMiddle(plan.points, routeOffsetFor(edge))
           let candidates = []
-          if (plan.mode === 'bend') {
+          if (plan.mode === 'bend' || plan.mode === 'minimal') {
             candidates = candidatesAlong(points, box, box !== null && box.numbered)
           } else if (box !== null) {
             const channelIndices = plan.channelIndices
@@ -2116,6 +2996,7 @@ window.__ModuleLoader__.load({
           }
           annotated.push({
             edge, kind: 'long', points, labelPoints: points,
+            startAxis: anchorAxisFor(source, points[0]), endAxis: anchorAxisFor(target, points[points.length - 1]),
             arrowDirection: {
               x: points[points.length - 1].x - points[points.length - 2].x,
               y: points[points.length - 1].y - points[points.length - 2].y,
@@ -2125,17 +3006,21 @@ window.__ModuleLoader__.load({
           return
         }
         if (backEdges.has(edgeIndex)) {
-          const preferredRight = (source.cx + target.cx) / 2 >= graphCenter
+          const preferredRight = chooseChannelSide(source, target)
           backSequence += 1
           const sequence = backSequence
           const channelXFor = (right) => (right
             ? maxNodeRight + 44 + sequence * 16
             : minNodeLeft - 44 - sequence * 16)
           const plan = planSideRoute(edge, source, target, 'back', preferredRight, channelXFor, sequence)
+          if (plan.mode !== 'minimal') {
+            if (plan.sideRight) channelRightCount += 1
+            else channelLeftCount += 1
+          }
           const sideRight = plan.sideRight
           const points = shiftMiddle(plan.points, routeOffsetFor(edge))
           let candidates = []
-          if (plan.mode === 'bend') {
+          if (plan.mode === 'bend' || plan.mode === 'minimal') {
             candidates = candidatesAlong(points, box, box !== null && box.numbered)
           } else if (box !== null) {
             const channelIndices = plan.channelIndices
@@ -2155,6 +3040,7 @@ window.__ModuleLoader__.load({
           }
           annotated.push({
             edge, kind: 'back', points, labelPoints: points,
+            startAxis: anchorAxisFor(source, points[0]), endAxis: anchorAxisFor(target, points[points.length - 1]),
             arrowDirection: {
               x: points[points.length - 1].x - points[points.length - 2].x,
               y: points[points.length - 1].y - points[points.length - 2].y,
@@ -2172,10 +3058,25 @@ window.__ModuleLoader__.load({
         const end = connection !== null && connection.toAngle !== undefined
           ? boxAnchorAtAngle(target, connection.toAngle)
           : boxAnchor(target, route[route.length - 2])
-        const points = shiftMiddle([start].concat(route.slice(1, -1)).concat([end]), routeOffsetFor(edge))
+        let basePoints = [start].concat(route.slice(1, -1)).concat([end])
+        if (connection !== null) {
+          let routed = customConnectionRoute(edge, 'forward', source, target, start, end)
+          if (routed === null) {
+            // Minimal detours are impossible (for example a bottom anchor with
+            // more states below it): use the regular outside-channel route so
+            // the line still avoids every state box.
+            const preferredRight = (source.cx + target.cx) / 2 >= graphCenter
+            const fallbackChannel = (right) => (right ? maxNodeRight + 40 : minNodeLeft - 40)
+            const fallbackPlan = planSideRoute(edge, source, target, 'long', preferredRight, fallbackChannel, 0)
+            if (fallbackPlan !== null && Array.isArray(fallbackPlan.points)) routed = fallbackPlan.points
+          }
+          if (routed !== null) basePoints = routed
+        }
+        const points = shiftMiddle(basePoints, routeOffsetFor(edge))
         const candidates = candidatesAlong(points, box, box !== null && box.numbered)
         annotated.push({
           edge, kind: 'forward', points, labelPoints: points,
+          startAxis: anchorAxisFor(source, points[0]), endAxis: anchorAxisFor(target, points[points.length - 1]),
           arrowDirection: {
             x: end.x - points[points.length - 2].x,
             y: end.y - points[points.length - 2].y,
@@ -2184,19 +3085,473 @@ window.__ModuleLoader__.load({
         })
       })
 
+      // --- spread automatic anchors along each state side -------------------
+      // Several edges must never share one point on a box: distinct anchors
+      // keep arrow directions readable and endpoints easy to grab. Custom
+      // connection points, self loops, reset arrows and manually bent routes
+      // stay fixed and act as obstacles for the automatic endpoints.
+      const anchorSlots = new Map()
+      const anchorSlot = (node, side) => {
+        const key = node.name + '\u0000' + side
+        let slot = anchorSlots.get(key)
+        if (slot === undefined) {
+          slot = { node, side, fixed: [], auto: [] }
+          anchorSlots.set(key, slot)
+        }
+        return slot
+      }
+      const reserveAnchor = (node, side, point) => {
+        anchorSlot(node, side).fixed.push(point)
+      }
+      for (const resetName of resetStateNames) {
+        const resetAnchorNode = nodes.get(resetName)
+        if (resetAnchorNode !== undefined) {
+          reserveAnchor(resetAnchorNode, 'top', { x: resetAnchorNode.cx, y: resetAnchorNode.y })
+        }
+      }
+      const facingSide = (node, other) => {
+        const dx = other.cx - node.cx
+        const dy = other.cy - node.cy
+        if (dx === 0 && dy === 0) return 'top'
+        const nx = Math.abs(dx) / Math.max(1, node.width / 2)
+        const ny = Math.abs(dy) / Math.max(1, node.height / 2)
+        if (ny >= nx) return dy >= 0 ? 'bottom' : 'top'
+        return dx >= 0 ? 'right' : 'left'
+      }
+      for (const item of annotated) {
+        if (item.kind === 'self') {
+          const node = nodes.get(item.edge.from)
+          reserveAnchor(node, anchorSideFor(node, item.points[0]), item.points[0])
+          reserveAnchor(node, anchorSideFor(node, item.points[2]), item.points[2])
+          continue
+        }
+        const source = nodes.get(item.edge.from)
+        const target = nodes.get(item.edge.to)
+        const connection = connectionOverride(item.edge)
+        const fixed = connection !== null || routeOffsetFor(item.edge) !== null
+        const startPoint = item.points[0]
+        const endPoint = item.points[item.points.length - 1]
+        const directional = item.kind === 'forward' || item.kind === 'radial'
+        const startSide = directional ? facingSide(source, target) : anchorSideFor(source, startPoint)
+        const endSide = directional ? facingSide(target, source) : anchorSideFor(target, endPoint)
+        if (fixed) {
+          reserveAnchor(source, startSide, startPoint)
+          reserveAnchor(target, endSide, endPoint)
+          continue
+        }
+        const startEntry = { item, end: 'start', point: startPoint }
+        const endEntry = { item, end: 'end', point: endPoint }
+        item.autoStart = startEntry
+        item.autoEnd = endEntry
+        anchorSlot(source, startSide).auto.push(startEntry)
+        anchorSlot(target, endSide).auto.push(endEntry)
+      }
+      const clampAnchor = (value, low, high) => Math.max(low, Math.min(high, value))
+      for (const slot of anchorSlots.values()) {
+        const node = slot.node
+        const horizontal = slot.side === 'top' || slot.side === 'bottom'
+        const low = horizontal ? node.x + 10 : node.y + 5
+        const high = horizontal ? node.x + node.width - 10 : node.y + node.height - 5
+        if (high <= low) continue
+        const coordOf = (point) => (horizontal ? point.x : point.y)
+        const pointAt = (value, original) => (horizontal ? { x: value, y: original.y } : { x: original.x, y: value })
+        const fixedCoords = Array.from(new Set(slot.fixed.map(point => coordOf(point).toFixed(2)).map(Number))).sort((a, b) => a - b)
+        const clearance = horizontal ? 9 : 6
+        const intervals = []
+        let cursor = low
+        for (const fixed of fixedCoords) {
+          const left = fixed - clearance
+          const right = fixed + clearance
+          if (left > cursor) intervals.push([cursor, Math.min(high, left)])
+          cursor = Math.max(cursor, right)
+        }
+        if (cursor < high) intervals.push([cursor, high])
+        const usable = intervals.filter(interval => interval[1] - interval[0] > 0.5)
+        const autos = slot.auto.slice().sort((a, b) => coordOf(a.point) - coordOf(b.point))
+        if (autos.length === 0) continue
+        if (usable.length === 0) {
+          // No clean gap is left on this side; spread the anchors across the
+          // whole side rather than stacking them on one point.
+          autos.forEach((entry, index) => {
+            const value = low + (high - low) * ((index + 1) / (autos.length + 1))
+            entry.result = pointAt(value, entry.point)
+          })
+          continue
+        }
+        const groups = usable.map(() => [])
+        for (const entry of autos) {
+          const desired = clampAnchor(coordOf(entry.point), low, high)
+          let bestIndex = 0
+          let bestDistance = Infinity
+          usable.forEach((interval, index) => {
+            const distance = desired < interval[0] ? interval[0] - desired : (desired > interval[1] ? desired - interval[1] : 0)
+            if (distance < bestDistance - 1e-6) {
+              bestDistance = distance
+              bestIndex = index
+            }
+          })
+          groups[bestIndex].push(entry)
+        }
+        usable.forEach((interval, index) => {
+          const entries = groups[index]
+          if (entries.length === 0) return
+          entries.sort((a, b) => coordOf(a.point) - coordOf(b.point))
+          const [left, right] = interval
+          if (entries.length === 1) {
+            const value = clampAnchor(coordOf(entries[0].point), left, right)
+            entries[0].result = pointAt(value, entries[0].point)
+            return
+          }
+          const span = right - left
+          entries.forEach((entry, position) => {
+            const value = left + span * ((position + 1) / (entries.length + 1))
+            entry.result = pointAt(value, entry.point)
+          })
+        })
+      }
+      for (const item of annotated) {
+        if (item.kind === 'self') continue
+        const startEntry = item.autoStart
+        const endEntry = item.autoEnd
+        if (startEntry === undefined && endEntry === undefined) continue
+        const source = nodes.get(item.edge.from)
+        const target = nodes.get(item.edge.to)
+        const oldStart = item.points[0]
+        const oldEnd = item.points[item.points.length - 1]
+        const newStart = startEntry !== undefined && startEntry.result !== undefined ? startEntry.result : oldStart
+        const newEnd = endEntry !== undefined && endEntry.result !== undefined ? endEntry.result : oldEnd
+        if (newStart === oldStart && newEnd === oldEnd) continue
+        const newStartAxis = anchorAxisFor(source, newStart)
+        const newEndAxis = anchorAxisFor(target, newEnd)
+        if (item.kind === 'radial') {
+          item.startAxis = newStartAxis
+          item.endAxis = newEndAxis
+          const plan = planStarRoute(item.edge, source, target, { start: newStart, end: newEnd })
+          item.points = plan.via === null ? [newStart, newEnd] : [newStart, plan.via, newEnd]
+          continue
+        }
+        const previousStartAxis = item.startAxis
+        const previousEndAxis = item.endAxis
+        item.startAxis = newStartAxis
+        item.endAxis = newEndAxis
+        if (item.kind === 'forward') {
+          item.points = [newStart, newEnd]
+          continue
+        }
+        const points = item.points.slice()
+        const last = points.length - 1
+        points[0] = newStart
+        points[last] = newEnd
+        if (points.length === 4) {
+          if (previousStartAxis === 'h' && previousEndAxis === 'h') {
+            points[1] = { x: points[1].x, y: newStart.y }
+            points[2] = { x: points[2].x, y: newEnd.y }
+          } else if (previousStartAxis === 'v' && previousEndAxis === 'v') {
+            points[1] = { x: newStart.x, y: points[1].y }
+            points[2] = { x: newEnd.x, y: points[2].y }
+          }
+        } else if (points.length === 6) {
+          points[1] = { x: newStart.x, y: points[1].y }
+          points[4] = { x: newEnd.x, y: points[4].y }
+        }
+        item.points = points
+      }
+
       // --- labels: place after every edge path is known ---------------------
       // A label must not cover another edge's line, another label or a box.
+      const starRoundedRoute = (item) => {
+        const start = item.points[0]
+        const end = item.points[item.points.length - 1]
+        const via = item.points.length === 3 ? item.points[1] : null
+        const source = nodes.get(item.edge.from)
+        const target = nodes.get(item.edge.to)
+        const startAxis = item.startAxis
+        const endAxis = item.endAxis
+        if (startAxis === undefined || endAxis === undefined || source === undefined || target === undefined) {
+          return orthogonalizePolyline(item.points, startAxis, endAxis)
+        }
+        const exclude = [item.edge.from, item.edge.to]
+        const startOut = startAxis === 'v'
+          ? (start.y <= source.cy ? -1 : 1)
+          : (start.x <= source.cx ? -1 : 1)
+        const endOut = endAxis === 'v'
+          ? (end.y <= target.cy ? -1 : 1)
+          : (end.x <= target.cx ? -1 : 1)
+        const stub = 16
+        const midX = (start.x + end.x) / 2
+        const midY = (start.y + end.y) / 2
+        const candidates = []
+        const add = (points) => {
+          const simplified = simplifyOrthogonal(points)
+          if (simplified.length >= 2) candidates.push(simplified)
+        }
+        if (startAxis === 'v' && endAxis === 'v') {
+          add([start, { x: start.x, y: midY }, { x: end.x, y: midY }, end])
+          if (via !== null) add([start, { x: start.x, y: via.y }, { x: end.x, y: via.y }, end])
+          const endStubY = end.y + endOut * stub
+          const channels = []
+          if (via !== null) channels.push(via.x)
+          channels.push(midX, minNodeLeft - 40, maxNodeRight + 40)
+          for (const channelX of channels) {
+            add([start, { x: channelX, y: start.y }, { x: channelX, y: endStubY }, { x: end.x, y: endStubY }, end])
+          }
+        } else if (startAxis === 'h' && endAxis === 'h') {
+          add([start, { x: midX, y: start.y }, { x: midX, y: end.y }, end])
+          if (via !== null) add([start, { x: via.x, y: start.y }, { x: via.x, y: end.y }, end])
+          const endStubX = end.x + endOut * stub
+          const channels = []
+          if (via !== null) channels.push(via.y)
+          channels.push(midY, minNodeTop - 40, maxNodeBottom + 40)
+          for (const channelY of channels) {
+            add([start, { x: start.x, y: channelY }, { x: endStubX, y: channelY }, { x: endStubX, y: end.y }, end])
+          }
+        } else {
+          if (startAxis === 'h') add([start, { x: end.x, y: start.y }, end])
+          else add([start, { x: start.x, y: end.y }, end])
+          if (startAxis === 'h') add([start, { x: start.x, y: end.y }, end])
+          else add([start, { x: end.x, y: start.y }, end])
+          const endStubY = end.y + endOut * stub
+          const endStubX = end.x + endOut * stub
+          const channels = []
+          if (via !== null) channels.push(via.x)
+          channels.push(midX, minNodeLeft - 40, maxNodeRight + 40)
+          for (const channelX of channels) {
+            add([start, { x: start.x, y: start.y + startOut * stub },
+              { x: channelX, y: start.y + startOut * stub },
+              { x: channelX, y: end.y + endOut * stub }, end])
+            add([start, { x: channelX, y: start.y },
+              { x: channelX, y: endStubY }, { x: end.x, y: endStubY }, end])
+          }
+          const endStubXfallback = endStubX
+          const channelsY = []
+          if (via !== null) channelsY.push(via.y)
+          channelsY.push(midY, minNodeTop - 40, maxNodeBottom + 40)
+          for (const channelY of channelsY) {
+            add([start, { x: start.x, y: channelY }, { x: endStubXfallback, y: channelY }, { x: endStubXfallback, y: end.y }, end])
+          }
+        }
+        for (const candidate of candidates) {
+          if (!starRouteBlocked(candidate, exclude)) return candidate
+        }
+        return orthogonalizePolyline(item.points, startAxis, endAxis)
+      }
+
+      const cubicCurveSamples = (start, control1, control2, end, steps) => {
+        const total = Math.max(4, steps)
+        const samples = []
+        for (let step = 0; step <= total; step += 1) {
+          const ratio = step / total
+          const inverse = 1 - ratio
+          samples.push({
+            x: inverse * inverse * inverse * start.x + 3 * inverse * inverse * ratio * control1.x
+              + 3 * inverse * ratio * ratio * control2.x + ratio * ratio * ratio * end.x,
+            y: inverse * inverse * inverse * start.y + 3 * inverse * inverse * ratio * control1.y
+              + 3 * inverse * ratio * ratio * control2.y + ratio * ratio * ratio * end.y,
+          })
+        }
+        return samples
+      }
+      const curveHitsNodes = (samples, avoidNodes) => {
+        let count = 0
+        for (const node of avoidNodes) {
+          for (const point of samples) {
+            if (point.x > node.x - 5 && point.x < node.x + node.width + 5
+              && point.y > node.y - 5 && point.y < node.y + node.height + 5) {
+              count += 1
+              break
+            }
+          }
+        }
+        return count
+      }
+      const curveHitsOwnBox = (samples, node) => {
+        if (node === undefined || node === null) return false
+        // Check every segment between samples, not just the sample vertices:
+        // a curve can pass through a box between two sampled points that sit
+        // just outside its border.
+        for (let index = 0; index < samples.length - 1; index += 1) {
+          const from = samples[index]
+          const to = samples[index + 1]
+          for (const ratio of [0.1, 0.3, 0.5, 0.7, 0.9]) {
+            const x = from.x + (to.x - from.x) * ratio
+            const y = from.y + (to.y - from.y) * ratio
+            if (x > node.x + 1 && x < node.x + node.width - 1
+              && y > node.y + 1 && y < node.y + node.height - 1) return true
+          }
+        }
+        return false
+      }
+      // A curved edge is regenerated from its anchors and outward tangents;
+      // it must not inherit the vertices of the previous straight/rounded
+      // route. Candidate cubics are checked against state boxes, preferring a
+      // smooth curve that leaves and enters perpendicular to the box sides.
+      const freshCurveForItem = (item) => {
+        const source = nodes.get(item.edge.from)
+        const target = nodes.get(item.edge.to)
+        const movedConnection = connectionOverride(item.edge) !== null
+        if (source === undefined || target === undefined || (item.points.length <= 2 && !movedConnection)) return null
+        const start = item.points[0]
+        const end = item.points[item.points.length - 1]
+        const outwardFor = (node, point) => {
+          const side = anchorSideFor(node, point)
+          if (side === 'top') return { x: 0, y: -1 }
+          if (side === 'bottom') return { x: 0, y: 1 }
+          if (side === 'left') return { x: -1, y: 0 }
+          return { x: 1, y: 0 }
+        }
+        const startOut = outwardFor(source, start)
+        const endOut = outwardFor(target, end)
+        const avoid = realNodes.filter(node => node.id !== item.edge.from && node.id !== item.edge.to)
+        const interior = item.points.slice(1, -1)
+        const candidates = []
+        const addCubic = (control1, control2, label) => {
+          candidates.push({ control1, control2, label })
+        }
+        const distance = Math.hypot(end.x - start.x, end.y - start.y) || 1
+        const stub = Math.min(150, Math.max(28, distance * 0.3))
+        // Any detour the old straight/rounded route made (to a side channel
+        // or an outer lane) becomes the bulge of a single smooth cubic. The
+        // control points are placed far enough out that the curve's widest
+        // point clears that channel, and the endpoint stubs keep it leaving
+        // and entering the state boxes along their normals instead of sliding
+        // along a border.
+        const excursions = []
+        if (interior.length > 0) {
+          const minX = Math.min(...interior.map(point => point.x))
+          const maxX = Math.max(...interior.map(point => point.x))
+          const minY = Math.min(...interior.map(point => point.y))
+          const maxY = Math.max(...interior.map(point => point.y))
+          const lowX = Math.min(start.x, end.x)
+          const highX = Math.max(start.x, end.x)
+          const lowY = Math.min(start.y, end.y)
+          const highY = Math.max(start.y, end.y)
+          if (minX < lowX - 6) excursions.push({ axis: 'x', sign: -1, outer: minX, reach: lowX - minX })
+          if (maxX > highX + 6) excursions.push({ axis: 'x', sign: 1, outer: maxX, reach: maxX - highX })
+          if (minY < lowY - 6) excursions.push({ axis: 'y', sign: -1, outer: minY, reach: lowY - minY })
+          if (maxY > highY + 6) excursions.push({ axis: 'y', sign: 1, outer: maxY, reach: maxY - highY })
+          excursions.sort((left, right) => right.reach - left.reach)
+        }
+        for (const excursion of excursions) {
+          const targetMid = excursion.outer + excursion.sign * 16
+          if (excursion.axis === 'x') {
+            const controlX = (8 * targetMid - start.x - end.x) / 6
+            addCubic(
+              { x: controlX, y: start.y + startOut.y * stub },
+              { x: controlX, y: end.y + endOut.y * stub },
+              'channel-x',
+            )
+          } else {
+            const controlY = (8 * targetMid - start.y - end.y) / 6
+            addCubic(
+              { x: start.x + startOut.x * stub, y: controlY },
+              { x: end.x + endOut.x * stub, y: controlY },
+              'channel-y',
+            )
+          }
+        }
+        // Smooth arcs guided by each waypoint of the safe polyline route:
+        // a quadratic through the waypoint converted to a cubic. This keeps
+        // the fresh curve single-segment even when direct tangents would have
+        // to loop through an endpoint box.
+        for (const guide of interior) {
+          addCubic(
+            { x: start.x + (guide.x - start.x) * 2 / 3, y: start.y + (guide.y - start.y) * 2 / 3 },
+            { x: end.x + (guide.x - end.x) * 2 / 3, y: end.y + (guide.y - end.y) * 2 / 3 },
+            'guide',
+          )
+        }
+        const directLength = Math.min(120, Math.max(24, distance * 0.38))
+        addCubic(
+          { x: start.x + startOut.x * directLength, y: start.y + startOut.y * directLength },
+          { x: end.x + endOut.x * directLength, y: end.y + endOut.y * directLength },
+          'direct',
+        )
+        const longLength = Math.min(180, Math.max(40, distance * 0.6))
+        addCubic(
+          { x: start.x + startOut.x * longLength, y: start.y + startOut.y * longLength },
+          { x: end.x + endOut.x * longLength, y: end.y + endOut.y * longLength },
+          'direct-long',
+        )
+        const bowControl = bowControlPoint(start, end, graphCenterPoint, avoid)
+        addCubic(
+          { x: start.x + (bowControl.x - start.x) * 2 / 3, y: start.y + (bowControl.y - start.y) * 2 / 3 },
+          { x: end.x + (bowControl.x - end.x) * 2 / 3, y: end.y + (bowControl.y - end.y) * 2 / 3 },
+          'bow',
+        )
+        if (connectionOverride(item.edge) !== null) {
+          // After moving a connection point, prefer the direct smooth curve
+          // before considering the old route's channel shape.
+          const direct = candidates.filter(candidate => candidate.label === 'direct'
+            || candidate.label === 'direct-long' || candidate.label === 'bow' || candidate.label === 'guide')
+          const channels = candidates.filter(candidate => candidate.label !== 'direct'
+            && candidate.label !== 'direct-long' && candidate.label !== 'bow' && candidate.label !== 'guide')
+          candidates.length = 0
+          candidates.push(...direct, ...channels)
+        }
+        let best = null
+        for (const candidate of candidates) {
+          const samples = cubicCurveSamples(start, candidate.control1, candidate.control2, end, 20)
+          const hits = curveHitsNodes(samples, avoid)
+            + (curveHitsOwnBox(samples, source) ? 1 : 0)
+            + (curveHitsOwnBox(samples, target) ? 1 : 0)
+          const entry = {
+            control1: candidate.control1,
+            control2: candidate.control2,
+            samples,
+            hits,
+          }
+          if (hits === 0) return entry
+          if (best === null || hits < best.hits) best = entry
+        }
+        // If no fresh curve avoids the boxes, keep the old geometry (which
+        // was already routed around them) instead of cutting through a box.
+        const oldSamples = sampleSmoothPoints(item.points, 8)
+        const oldHits = curveHitsNodes(oldSamples, avoid)
+          + (curveHitsOwnBox(oldSamples, source) ? 1 : 0)
+          + (curveHitsOwnBox(oldSamples, target) ? 1 : 0)
+        if (best === null || oldHits <= best.hits) return null
+        return best
+      };
+
       const routeForItem = (item) => {
         const shape = resolvedShapeFor(item.edge, item.kind)
+        item.curveCubic = null
         if (item.kind === 'self') {
-          return shape === 'curve'
-            ? sampleQuadraticPoints(item.points[0], item.points[1], item.points[2], 16)
-            : item.points
+          item.curveControl = null
+          if (shape === 'curve') return sampleQuadraticPoints(item.points[0], item.points[1], item.points[2], 16)
+          if (shape === 'rounded') return orthogonalSelfPoints(item.points)
+          return item.points
         }
-        return shape === 'curve' ? sampleSmoothPoints(item.points, 8) : item.points
+        if (shape === 'rounded') {
+          item.curveControl = null
+          if (item.kind === 'radial') return starRoundedRoute(item)
+          return orthogonalizePolyline(item.points, item.startAxis, item.endAxis)
+        }
+        if (shape === 'curve') {
+          const explicitCurve = edgeShapes[transitionKey(item.edge.from, item.edge.to)] === 'curve'
+          if (explicitCurve && (item.points.length > 2 || connectionOverride(item.edge) !== null)) {
+            const fresh = freshCurveForItem(item)
+            if (fresh !== null) {
+              item.curveControl = null
+              item.curveCubic = { control1: fresh.control1, control2: fresh.control2 }
+              return fresh.samples
+            }
+          }
+          if (item.points.length === 2 && explicitCurve) {
+            const avoid = realNodes.filter(node => node.name !== item.edge.from && node.name !== item.edge.to)
+            const control = bowControlPoint(item.points[0], item.points[1], graphCenterPoint, avoid)
+            item.curveControl = control
+            return sampleQuadraticPoints(item.points[0], control, item.points[1], 14)
+          }
+          item.curveControl = null
+          return sampleSmoothPoints(item.points, 8)
+        }
+        item.curveControl = null
+        return item.points
       }
       for (const item of annotated) {
         const route = routeForItem(item)
+        item.route = route
         for (let index = 0; index < route.length - 1; index += 1) {
           const segment = { a: route[index], b: route[index + 1], owner: item }
           insertSegment(segment)
@@ -2204,17 +3559,44 @@ window.__ModuleLoader__.load({
       }
       occupancy.clear()
       for (const rect of nodeRects) insertOccupied({ x: rect.x - 6, y: rect.y - 6, width: rect.width + 12, height: rect.height + 12 })
-      for (const item of annotated) {
+      const labelOrder = annotated.slice().sort((left, right) => {
+        const leftArea = left.box === null ? 0 : left.box.width * left.box.height
+        const rightArea = right.box === null ? 0 : right.box.width * right.box.height
+        return rightArea - leftArea
+      })
+      for (const item of labelOrder) {
         if (item.box === null) { item.labelCenter = null; continue }
-        const route = routeForItem(item)
+        const route = item.route
+        const candidates = candidatesAlong(route, item.box, item.box.numbered)
+        if (item.kind === 'self' && !item.box.numbered && item.points.length >= 3) {
+          // Classic placement above the loop, with side columns for labels
+          // when the arc itself is crowded.
+          const start = item.points[0]
+          const apex = item.points[1]
+          const end = item.points[2]
+          const centerX = (start.x + end.x) / 2
+          for (const offset of [34, 50, 68, 88, 110]) {
+            candidates.push({ x: centerX, y: start.y - 52 - offset - item.box.height / 2 + 12 })
+          }
+          const sideOffset = item.box.width / 2 + 8
+          for (const extra of [0, 14, 28, 42, 56, 72, 90]) {
+            for (const side of [-1, 1]) {
+              candidates.push({
+                x: centerX + side * sideOffset,
+                y: start.y - 8 - item.box.height / 2 - extra,
+              })
+            }
+          }
+        }
         const makeFallback = () => {
           const extras = []
-          const base = Math.max(item.box.width, item.box.height) / 2 + 16
-          for (const fraction of [0.5, 0.32, 0.68, 0.18, 0.82]) {
+          for (const fraction of [0.5, 0.32, 0.68, 0.18, 0.82, 0.1, 0.9]) {
             const location = pointAtPolylinePercent(route, fraction)
             if (location === null) continue
-            for (const extra of [0, 18, 40, 70, 105, 145, 190]) {
-              const distance = base + extra
+            const clearance = Math.abs(location.normal.x) * item.box.width / 2
+              + Math.abs(location.normal.y) * item.box.height / 2 + 16
+            for (const extra of [0, 18, 40, 70, 105, 145, 190, 250, 330, 430, 550]) {
+              const distance = clearance + extra
               for (const sign of [1, -1]) {
                 extras.push({
                   x: location.point.x + location.normal.x * sign * distance,
@@ -2226,8 +3608,8 @@ window.__ModuleLoader__.load({
           return extras
         }
         const placed = item.customPlacement !== null
-          ? placeCustomLabel(item.labelPoints || item.points, item.box, item.customPlacement, item.box.numbered)
-          : placeLabel(item.candidates, item.box, item, makeFallback)
+          ? placeCustomLabel(route, item.box, item.customPlacement, item.box.numbered)
+          : placeLabel(candidates, item.box, item, makeFallback)
         item.labelCenter = placed === null ? null : placed.candidate
         if (placed !== null) { labelRects.push(placed.rect); insertOccupied(placed.rect) }
       }
@@ -2248,6 +3630,166 @@ window.__ModuleLoader__.load({
         item.colorIndex = colorIndex >= EDGE_PALETTE_SIZE ? 0 : colorIndex
       })
 
+      // Reset/set arrows are editable just like edges: the arrow tip attaches to
+      // the target box border, the start dot can move, and the shaft may carry
+      // a manual bend. Geometry is computed from the current node positions.
+      const startGuardDescriptors = []
+      if (fsm.resetState !== null && fsm.resetState !== undefined && nodes.get(fsm.resetState) !== undefined) {
+        startGuardDescriptors.push({
+          kind: 'reset',
+          index: 0,
+          key: 'reset',
+          state: fsm.resetState,
+          condition: fsm.resetCondition || fsm.resetSignal || '',
+          signal: fsm.resetSignal || '',
+        })
+      }
+      ;(Array.isArray(fsm.priorityResets) ? fsm.priorityResets : []).forEach((guard, index) => {
+        if (guard === null || guard === undefined || typeof guard.state !== 'string') return
+        if (nodes.get(guard.state) === undefined) return
+        startGuardDescriptors.push({
+          kind: 'priority',
+          index,
+          key: 'p' + index,
+          state: guard.state,
+          condition: guard.condition || '',
+          signal: '',
+        })
+      })
+      const buildStartGuards = () => {
+        const counts = new Map()
+        for (const guard of startGuardDescriptors) {
+          counts.set(guard.state, (counts.get(guard.state) || 0) + 1)
+        }
+        const seen = new Map()
+        return startGuardDescriptors.map((guard) => {
+          const node = nodes.get(guard.state)
+          const count = counts.get(guard.state) || 1
+          const position = seen.get(guard.state) || 0
+          seen.set(guard.state, position + 1)
+          const baseCx = node.x + node.width / 2 + (position - (count - 1) / 2) * 18
+          const baseY = node.y - 34
+          const entry = guardLayouts[guard.key] === undefined ? {} : guardLayouts[guard.key]
+          const startOffset = entry.startOffset === undefined ? null : entry.startOffset
+          const routeOffset = entry.routeOffset === undefined ? null : entry.routeOffset
+          const start = {
+            x: baseCx + (startOffset === null ? 0 : startOffset.x),
+            y: baseY + (startOffset === null ? 0 : startOffset.y),
+          }
+          let end = { x: baseCx, y: node.y - 3 }
+          let toAngle = null
+          if (typeof entry.toAngle === 'number' && Number.isFinite(entry.toAngle)) {
+            toAngle = entry.toAngle
+            end = boxAnchorAtAngle(node, toAngle)
+          }
+          let control = null
+          let path = 'M' + start.x.toFixed(1) + ',' + start.y.toFixed(1)
+            + ' L' + end.x.toFixed(1) + ',' + end.y.toFixed(1)
+          let direction = { x: end.x - start.x, y: end.y - start.y }
+          if (routeOffset !== null) {
+            control = {
+              x: (start.x + end.x) / 2 + routeOffset.x * 2,
+              y: (start.y + end.y) / 2 + routeOffset.y * 2,
+            }
+            path = 'M' + start.x.toFixed(1) + ',' + start.y.toFixed(1)
+              + ' Q' + control.x.toFixed(1) + ',' + control.y.toFixed(1)
+              + ' ' + end.x.toFixed(1) + ',' + end.y.toFixed(1)
+            direction = { x: end.x - control.x, y: end.y - control.y }
+          }
+          if (Math.abs(direction.x) < 0.0001 && Math.abs(direction.y) < 0.0001) {
+            direction = { x: 0, y: -1 }
+          }
+          // Only the if-condition itself is shown; no type words such as
+          // "priority" or "reset" are added to the visible label.
+          const guardName = guard.condition !== '' ? guard.condition : (guard.signal !== '' ? guard.signal : '')
+          const labelText = guardName
+          return {
+            ...guard,
+            start,
+            end,
+            control,
+            path,
+            arrow: arrowHead(end, direction.x, direction.y),
+            labelText,
+            title: labelText,
+            toAngle,
+            startOffset: startOffset === null ? null : { x: startOffset.x, y: startOffset.y },
+            routeOffset: routeOffset === null ? null : { x: routeOffset.x, y: routeOffset.y },
+            baseStart: { x: baseCx, y: baseY },
+            baseEnd: { x: baseCx, y: node.y - 3 },
+          }
+        })
+      }
+      const localStartGuards = buildStartGuards()
+      const placeGuardLabels = (guards) => {
+        const labels = []
+        for (const guard of guards) {
+          if (guard.labelText === undefined || guard.labelText === '') {
+            labels.push(null)
+            continue
+          }
+          const lines = wrapLabel(guard.labelText, 20)
+          const box = {
+            text: guard.labelText,
+            lines,
+            width: Math.max(...lines.map(line => estimateTextWidth(line, 11))) + 12,
+            height: lines.length * 14 + 6,
+            numbered: false,
+          }
+          const route = guard.control === null || guard.control === undefined
+            ? [guard.start, guard.end]
+            : sampleQuadraticPoints(guard.start, guard.control, guard.end, 16)
+          const candidates = candidatesAlong(route, box, false)
+          // Also prefer spots beside the start dot and target tip, where reset
+          // arrows usually carry their names in state diagrams.
+          for (const fraction of [0.25, 0.75, 0.5]) {
+            const base = {
+              x: guard.start.x + (guard.end.x - guard.start.x) * fraction,
+              y: guard.start.y + (guard.end.y - guard.start.y) * fraction,
+            }
+            for (const extra of [16, 28, 44, 64, 90, 120]) {
+              for (const sign of [1, -1]) {
+                candidates.push({ x: base.x + sign * (box.width / 2 + extra), y: base.y - box.height / 2 - 8 })
+                candidates.push({ x: base.x + sign * (box.width / 2 + extra), y: base.y + box.height / 2 + 8 })
+              }
+            }
+          }
+          const makeFallback = () => {
+            const extras = []
+            for (const fraction of [0.5, 0.32, 0.68, 0.18, 0.82, 0.1, 0.9]) {
+              const location = pointAtPolylinePercent(route, fraction)
+              if (location === null) continue
+              const clearance = Math.abs(location.normal.x) * box.width / 2
+                + Math.abs(location.normal.y) * box.height / 2 + 16
+              for (const extra of [0, 18, 40, 70, 105, 145, 190, 250, 330, 430, 550]) {
+                const distance = clearance + extra
+                for (const sign of [1, -1]) {
+                  extras.push({
+                    x: location.point.x + location.normal.x * sign * distance,
+                    y: location.point.y + location.normal.y * sign * distance,
+                  })
+                }
+              }
+            }
+            return extras
+          }
+          const placed = placeLabel(candidates, box, null, makeFallback)
+          if (placed === null) {
+            labels.push(null)
+            continue
+          }
+          labels.push({
+            text: guard.labelText,
+            lines,
+            center: { x: placed.candidate.x, y: placed.candidate.y },
+            rect: placed.rect,
+          })
+          labelRects.push(placed.rect)
+          insertOccupied(placed.rect)
+        }
+        return labels
+      }
+      const localGuardLabels = placeGuardLabels(localStartGuards)
       // --- bounds, shift and path strings ---------------------------------
       let minX = Infinity
       let maxX = -Infinity
@@ -2259,12 +3801,34 @@ window.__ModuleLoader__.load({
         minY = Math.min(minY, node.y - 44)
         maxY = Math.max(maxY, node.y + node.height)
       }
-      for (const item of annotated) {
-        for (const point of item.points) {
+      for (const guard of localStartGuards) {
+        for (const point of [guard.start, guard.end, guard.control]) {
+          if (point === null || point === undefined) continue
           minX = Math.min(minX, point.x)
           maxX = Math.max(maxX, point.x)
           minY = Math.min(minY, point.y)
           maxY = Math.max(maxY, point.y)
+        }
+      }
+      for (const label of localGuardLabels) {
+        if (label === null) continue
+        minX = Math.min(minX, label.rect.x)
+        maxX = Math.max(maxX, label.rect.x + label.rect.width)
+        minY = Math.min(minY, label.rect.y)
+        maxY = Math.max(maxY, label.rect.y + label.rect.height)
+      }
+      for (const item of annotated) {
+        for (const point of (item.route || item.points)) {
+          minX = Math.min(minX, point.x)
+          maxX = Math.max(maxX, point.x)
+          minY = Math.min(minY, point.y)
+          maxY = Math.max(maxY, point.y)
+        }
+        if (item.curveControl !== null && item.curveControl !== undefined) {
+          minX = Math.min(minX, item.curveControl.x)
+          maxX = Math.max(maxX, item.curveControl.x)
+          minY = Math.min(minY, item.curveControl.y)
+          maxY = Math.max(maxY, item.curveControl.y)
         }
         if (item.labelCenter !== null) {
           minX = Math.min(minX, item.labelCenter.x - item.box.width / 2)
@@ -2290,10 +3854,11 @@ window.__ModuleLoader__.load({
         x: node.x,
         y: node.y,
         rank: node.rank,
-        reset: fsm.resetState === node.name,
+        reset: resetStateSet.has(node.name),
       }))
       const outputEdges = annotated.map(item => {
         const points = item.points.map(point => ({ x: point.x + shiftX, y: point.y + shiftY }))
+        const route = (item.route || item.points).map(point => ({ x: point.x + shiftX, y: point.y + shiftY }))
         let path
         const selfCurve = item.kind === 'self' && points.length >= 3
           ? 'M' + points[0].x.toFixed(1) + ',' + points[0].y.toFixed(1)
@@ -2302,21 +3867,40 @@ window.__ModuleLoader__.load({
           : ''
         const resolvedShape = resolvedShapeFor(item.edge, item.kind)
         if (resolvedShape === 'straight') path = straightPolylinePath(points)
-        else if (resolvedShape === 'rounded') path = roundedPolylinePath(points, 22)
-        else path = item.kind === 'self' ? selfCurve : smoothPolylinePath(points)
-        const tip = points[points.length - 1]
+        else if (resolvedShape === 'rounded') path = roundedPolylinePath(route, 22)
+        else if (item.kind === 'self') path = selfCurve
+        else if (item.curveCubic !== null && item.curveCubic !== undefined) {
+          const first = points[0]
+          const last = points[points.length - 1]
+          const control1 = { x: item.curveCubic.control1.x + shiftX, y: item.curveCubic.control1.y + shiftY }
+          const control2 = { x: item.curveCubic.control2.x + shiftX, y: item.curveCubic.control2.y + shiftY }
+          path = 'M' + first.x.toFixed(1) + ',' + first.y.toFixed(1)
+            + ' C' + control1.x.toFixed(1) + ',' + control1.y.toFixed(1)
+            + ' ' + control2.x.toFixed(1) + ',' + control2.y.toFixed(1)
+            + ' ' + last.x.toFixed(1) + ',' + last.y.toFixed(1)
+        }
+        else if (item.curveControl !== null && item.curveControl !== undefined && points.length === 2) {
+          const control = { x: item.curveControl.x + shiftX, y: item.curveControl.y + shiftY }
+          path = 'M' + points[0].x.toFixed(1) + ',' + points[0].y.toFixed(1)
+            + ' Q' + control.x.toFixed(1) + ',' + control.y.toFixed(1)
+            + ' ' + points[1].x.toFixed(1) + ',' + points[1].y.toFixed(1)
+        } else path = smoothPolylinePath(points)
+        const tip = route[route.length - 1]
+        const previous = route.length >= 2 ? route[route.length - 2] : tip
+        const arrowX = tip.x - previous.x
+        const arrowY = tip.y - previous.y
         return {
           from: item.edge.from,
           to: item.edge.to,
           self: item.kind === 'self',
           colorIndex: item.colorIndex,
           labels: item.edge.labels,
-          points: (item.labelPoints || item.points).map(point => ({ x: point.x + shiftX, y: point.y + shiftY })),
+          points: route,
           path,
-          arrow: arrowHead(tip, item.arrowDirection.x, item.arrowDirection.y),
+          arrow: arrowHead(tip, arrowX, arrowY),
           label: item.box === null ? '' : item.box.text,
-          startPoint: { x: points[0].x, y: points[0].y },
-          endPoint: { x: points[points.length - 1].x, y: points[points.length - 1].y },
+          startPoint: { x: route[0].x, y: route[0].y },
+          endPoint: { x: tip.x, y: tip.y },
           labelRect: item.box === null || item.labelCenter === null
             ? null
             : {
@@ -2331,13 +3915,36 @@ window.__ModuleLoader__.load({
             + (item.box === null || item.box.text === '' ? '' : ' · ' + item.box.text),
         }
       })
-      const resetNode = fsm.resetState !== null && nodes.has(fsm.resetState) ? nodes.get(fsm.resetState) : null
+      const resetNodes = resetStateNames
+        .map(name => nodes.get(name))
+        .filter(node => node !== undefined)
+      const resetNode = resetNodes.length > 0 ? resetNodes[0] : null
+      const startGuards = buildStartGuards()
+      startGuards.forEach((guard, index) => {
+        const label = localGuardLabels[index]
+        guard.label = label === null || label === undefined
+          ? null
+          : {
+            text: label.text,
+            lines: label.lines,
+            x: label.center.x + shiftX,
+            y: label.center.y + shiftY,
+            rect: {
+              x: label.rect.x + shiftX,
+              y: label.rect.y + shiftY,
+              width: label.rect.width,
+              height: label.rect.height,
+            },
+          }
+      })
       return {
         width: Math.round(maxX - minX + padding * 2),
         height: Math.round(maxY - minY + padding * 2),
         nodes: outputNodes,
         edges: outputEdges,
-        resetNode: resetNode === null ? null : nodes.get(fsm.resetState),
+        resetNode,
+        resetNodes,
+        startGuards,
       }
     }
 
@@ -2414,6 +4021,18 @@ window.__ModuleLoader__.load({
         : DEFAULT_EDGE_PALETTE
       const legendItems = Array.isArray(options.legend) ? options.legend : []
       const edgeStyles = options.edgeStyles === undefined || options.edgeStyles === null ? null : options.edgeStyles
+      const selectedEdgeKey = options.selectedEdge === undefined || options.selectedEdge === null
+        ? ''
+        : String(options.selectedEdge)
+      const selectedGuardKey = options.selectedGuard === undefined || options.selectedGuard === null
+        ? ''
+        : String(options.selectedGuard)
+      const edgeNumbers = options.edgeNumbers === undefined || options.edgeNumbers === null ? null : options.edgeNumbers
+      const fallbackNumbers = options.fallbackNumbers === undefined || options.fallbackNumbers === null
+        ? null
+        : options.fallbackNumbers
+      const previewLinks = Array.isArray(options.previewLinks) ? options.previewLinks : []
+      const pendingStates = Array.isArray(options.pendingStates) ? options.pendingStates : []
 
       const labelForEdge = (values) => values
         .map((value) => (numberMap[value] === undefined ? value : String(numberMap[value])))
@@ -2451,6 +4070,7 @@ window.__ModuleLoader__.load({
         + '.vfsm-svg .vfsm-node-rect{fill:' + colors.node + ';stroke:' + colors.border + ';stroke-width:1.2}'
         + '.vfsm-svg .vfsm-node.is-reset .vfsm-node-rect{stroke:' + colors.accent + ';stroke-width:2}'
         + '.vfsm-svg .vfsm-node.is-selected .vfsm-node-rect{stroke:' + colors.accent + ';stroke-width:2.6}'
+        + '.vfsm-svg .vfsm-node.is-pending .vfsm-node-rect{stroke:' + colors.accent + ';stroke-width:2;stroke-dasharray:5 3}'
         + '.vfsm-svg .vfsm-node-name{fill:' + colors.text + ';font-size:13px;font-weight:600}'
         + '.vfsm-svg .vfsm-node-enc{fill:' + colors.muted + ';font-size:10px}'
         + '.vfsm-svg .vfsm-edge-line{fill:none;stroke:' + colors.muted + ';stroke-width:1.3;stroke-linecap:round}'
@@ -2461,12 +4081,23 @@ window.__ModuleLoader__.load({
         + '.vfsm-svg .vfsm-edge.is-related .vfsm-edge-line{stroke:' + colors.accent + ';stroke-width:2}'
         + '.vfsm-svg .vfsm-arrow{fill:' + colors.muted + '}'
         + '.vfsm-svg .vfsm-edge.is-related .vfsm-arrow{fill:' + colors.accent + '}'
+        + '.vfsm-svg .vfsm-edge.is-selected .vfsm-edge-line{stroke-width:2.6}'
+        + '.vfsm-svg .vfsm-edge.is-selected .vfsm-edge-hit{stroke-width:22}'
+        + '.vfsm-svg .vfsm-preview-line{fill:none;stroke:' + colors.accent + ';stroke-width:1.8;stroke-dasharray:6 4}'
+        + '.vfsm-svg .vfsm-preview-arrow{fill:' + colors.accent + '}'
         + '.vfsm-svg .vfsm-label-rect{fill:' + colors.labelBg + ';stroke:' + colors.borderSoft + ';stroke-width:0.8}'
         + '.vfsm-svg .vfsm-label-rect.is-number{fill:' + colors.surface + ';stroke:none}'
         + '.vfsm-svg .vfsm-label-text{fill:' + colors.muted + ';font-size:11px}'
         + '.vfsm-svg .vfsm-start-dot{fill:' + colors.accent + '}'
         + '.vfsm-svg .vfsm-start-line{stroke:' + colors.accent + ';stroke-width:1.6;fill:none}'
         + '.vfsm-svg .vfsm-start-arrow{fill:' + colors.accent + '}'
+        + '.vfsm-svg .vfsm-start-guard{cursor:grab}'
+        + '.vfsm-svg .vfsm-start-guard.is-selected .vfsm-start-line{stroke-width:2.8}'
+        + '.vfsm-svg .vfsm-start-guard.is-selected .vfsm-start-dot{stroke:' + colors.surface + ';stroke-width:2}'
+        + '.vfsm-svg .vfsm-start-hit{fill:transparent;stroke:transparent}'
+        + '.vfsm-svg .vfsm-guard-label{pointer-events:none}'
+        + '.vfsm-svg .vfsm-guard-label-rect{fill:' + colors.labelBg + ';stroke:' + colors.borderSoft + ';stroke-width:0.8}'
+        + '.vfsm-svg .vfsm-guard-label-text{fill:' + colors.muted + ';font-size:11px}'
         + '.vfsm-svg .vfsm-legend-rule{stroke:' + colors.borderSoft + ';stroke-width:1}'
         + '.vfsm-svg .vfsm-legend-title{fill:' + colors.text + ';font-size:12px;font-weight:600}'
         + '.vfsm-svg .vfsm-legend-number{fill:' + colors.accent + ';font-size:11px;font-weight:600}'
@@ -2474,64 +4105,134 @@ window.__ModuleLoader__.load({
         + '</style>')
       lineParts.push('<rect x="0" y="0" width="' + diagram.width + '" height="' + rootHeight
         + '" fill="' + colors.surface + '"/>')
-      if (diagram.resetNode !== null) {
-        const node = diagram.resetNode
-        const cx = node.x + node.width / 2
+      const startNodes = Array.isArray(diagram.resetNodes)
+        ? diagram.resetNodes
+        : (diagram.resetNode !== null && diagram.resetNode !== undefined ? [diagram.resetNode] : [])
+      const startGuards = Array.isArray(diagram.startGuards)
+        ? diagram.startGuards
+        : startNodes.map((node, index) => ({
+          kind: index === 0 ? 'reset' : 'priority',
+          index,
+          state: node.name,
+          condition: '',
+          signal: '',
+        }))
+      const guardCounts = new Map()
+      for (const guard of startGuards) {
+        if (guard === null || guard === undefined) continue
+        guardCounts.set(guard.state, (guardCounts.get(guard.state) || 0) + 1)
+      }
+      const guardSeen = new Map()
+      for (let guardIndex = 0; guardIndex < startGuards.length; guardIndex += 1) {
+        const guard = startGuards[guardIndex]
+        const node = guard === null || guard === undefined ? undefined : startNodes.find(item => item.name === guard.state)
+        if (node === undefined) continue
+        const guardCount = guardCounts.get(guard.state) || 1
+        const guardPosition = guardSeen.get(guard.state) || 0
+        guardSeen.set(guard.state, guardPosition + 1)
+        const cx = node.x + node.width / 2 + (guardPosition - (guardCount - 1) / 2) * 18
         const dotY = node.y - 34
-        lineParts.push('<circle class="vfsm-start-dot" cx="' + cx.toFixed(1) + '" cy="' + dotY.toFixed(1) + '" r="4.5"/>')
-        lineParts.push('<path class="vfsm-start-line" d="M' + cx.toFixed(1) + ',' + (dotY + 4).toFixed(1)
-          + ' L' + cx.toFixed(1) + ',' + (node.y - 7).toFixed(1) + '"/>')
-        lineParts.push('<path class="vfsm-start-arrow" d="' + arrowHead({ x: cx, y: node.y - 3 }, 0, 1) + '"/>')
+        const start = guard.start === undefined ? { x: cx, y: dotY } : guard.start
+        const end = guard.end === undefined ? { x: cx, y: node.y - 3 } : guard.end
+        const linePath = guard.path === undefined
+          ? 'M' + start.x.toFixed(1) + ',' + start.y.toFixed(1) + ' L' + end.x.toFixed(1) + ',' + end.y.toFixed(1)
+          : guard.path
+        const arrowPath = guard.arrow === undefined ? arrowHead(end, 0, 1) : guard.arrow
+        const guardKey = guard.kind + ':' + guard.index
+        const selectedClass = selectedGuardKey === guardKey ? ' is-selected' : ''
+        const guardTitle = guard.title !== undefined && guard.title !== null
+          ? guard.title
+          : (guard.kind === 'reset'
+            ? (resetTag === '' ? 'reset' : resetTag) + (guard.condition === '' ? '' : ' ' + guard.condition) + ' → ' + guard.state
+            : (resetTag === '' ? '' : resetTag + ' ') + (guard.condition === '' ? '' : guard.condition + ' ') + '→ ' + guard.state)
+        lineParts.push('<g class="vfsm-start-guard' + selectedClass + '" data-start-guard="' + guardIndex
+          + '" data-start-kind="' + guard.kind + '" data-start-state="' + escapeXml(guard.state) + '">')
+        lineParts.push('<title>' + escapeXml(guardTitle) + '</title>')
+        // Wide transparent hit shapes: the shaft, the start dot anchor, and the
+        // arrow tip attached to the target box can each be dragged separately.
+        lineParts.push('<path class="vfsm-start-hit vfsm-start-hit-line" data-start-part="line" d="'
+          + linePath + '" stroke-width="16"/>')
+        lineParts.push('<circle class="vfsm-start-hit" data-start-part="start" cx="' + start.x.toFixed(1)
+          + '" cy="' + start.y.toFixed(1) + '" r="12"/>')
+        lineParts.push('<circle class="vfsm-start-hit" data-start-part="end" cx="' + end.x.toFixed(1)
+          + '" cy="' + end.y.toFixed(1) + '" r="12"/>')
+        lineParts.push('<path class="vfsm-start-line" data-start-part="line" d="' + linePath + '"/>')
+        lineParts.push('<circle class="vfsm-start-dot" data-start-part="start" cx="' + start.x.toFixed(1)
+          + '" cy="' + start.y.toFixed(1) + '" r="4.5"/>')
+        lineParts.push('<path class="vfsm-start-arrow" data-start-part="end" d="' + arrowPath + '"/>')
+        lineParts.push('</g>')
+      }
+      const isSelectedEdge = (edge) => selectedEdgeKey !== '' && transitionKey(edge.from, edge.to) === selectedEdgeKey
+      const renderEdge = (edge, edgeIndex) => {
+        const parts = []
+        const selectedEdge = isSelectedEdge(edge)
+          const related = selectedRelated(edge.from, edge.to)
+          const mode = modeForEdge(edge)
+          const customStyle = edgeStyles === null ? null : edgeStyles[transitionKey(edge.from, edge.to)]
+          const edgeColor = customStyle !== null && customStyle !== undefined && customStyle.color !== undefined
+            ? customStyle.color
+            : palette[(edge.colorIndex === undefined ? edgeIndex : edge.colorIndex) % palette.length]
+          const dash = customStyle !== null && customStyle !== undefined && customStyle.dash !== undefined
+            ? customStyle.dash
+            : ''
+          const strokeWidth = customStyle !== null && customStyle !== undefined && customStyle.width !== undefined
+            ? customStyle.width
+            : null
+          const lineStyle = 'stroke:' + edgeColor
+            + (dash === 'dashed' ? ';stroke-dasharray:7 5' : (dash === 'dotted' ? ';stroke-dasharray:1.5 4' : ''))
+            + (strokeWidth === null ? '' : ';stroke-width:' + strokeWidth)
+          let displayText = ''
+          if (mode === 'number') {
+            const key = transitionKey(edge.from, edge.to)
+            const numbers = edgeNumbers === null ? undefined : edgeNumbers[key]
+            const numberParts = []
+            if (Array.isArray(numbers)) {
+              for (const number of numbers) if (number !== undefined) numberParts.push(String(number))
+            }
+            if (numberParts.length === 0 && fallbackNumbers !== null && fallbackNumbers[key] !== undefined) {
+              numberParts.push(String(fallbackNumbers[key]))
+            }
+            if (numberParts.length > 0) displayText = numberParts.join(' / ')
+            else if (edge.labels.length > 0) displayText = labelForEdge(edge.labels)
+          } else {
+            displayText = edge.labels.join(' / ')
+          }
+          const displayLines = displayText === '' ? [] : wrapLabel(displayText, mode === 'number' ? 12 : 20)
+          parts.push('<g class="vfsm-edge' + (related ? ' is-related' : '')
+            + '" data-edge="' + edgeIndex + '">')
+          parts.push('<path class="vfsm-edge-hit" d="' + edge.path + '"/>')
+          parts.push('<path class="vfsm-edge-line" style="' + lineStyle + '" d="' + edge.path + '"/>')
+          parts.push('<path class="vfsm-arrow" style="fill:' + edgeColor + '" d="' + edge.arrow
+            + '"><title>' + escapeXml(edge.title) + '</title></path>')
+          if (displayLines.length > 0) {
+            const textWidth = Math.max(...displayLines.map(line => estimateTextWidth(line, 11)))
+            const boxWidth = textWidth + 12
+            const boxHeight = displayLines.length * 14 + 6
+            const boxX = edge.labelX - boxWidth / 2
+            const boxY = edge.labelY - boxHeight / 2
+            parts.push('<rect class="vfsm-label-rect' + (mode === 'number' ? ' is-number' : '')
+              + '" x="' + boxX.toFixed(1) + '" y="' + boxY.toFixed(1)
+              + '" width="' + boxWidth.toFixed(1) + '" height="' + boxHeight.toFixed(1) + '" rx="5"/>')
+            const startY = boxY + 12
+            displayLines.forEach((line, lineIndex) => {
+              parts.push('<text class="vfsm-label-text" style="fill:' + edgeColor + '" x="'
+                + edge.labelX.toFixed(1) + '" y="' + (startY + lineIndex * 14).toFixed(1)
+                + '" text-anchor="middle">' + escapeXml(line) + '</text>')
+            })
+          }
+          parts.push('</g>')
+        return parts.join('')
       }
       lineParts.push('<g class="vfsm-edges">')
       diagram.edges.forEach((edge, edgeIndex) => {
-        const related = selectedRelated(edge.from, edge.to)
-        const mode = modeForEdge(edge)
-        const customStyle = edgeStyles === null ? null : edgeStyles[transitionKey(edge.from, edge.to)]
-        const edgeColor = customStyle !== null && customStyle !== undefined && customStyle.color !== undefined
-          ? customStyle.color
-          : palette[(edge.colorIndex === undefined ? edgeIndex : edge.colorIndex) % palette.length]
-        const dash = customStyle !== null && customStyle !== undefined && customStyle.dash !== undefined
-          ? customStyle.dash
-          : ''
-        const strokeWidth = customStyle !== null && customStyle !== undefined && customStyle.width !== undefined
-          ? customStyle.width
-          : null
-        const lineStyle = 'stroke:' + edgeColor
-          + (dash === 'dashed' ? ';stroke-dasharray:7 5' : (dash === 'dotted' ? ';stroke-dasharray:1.5 4' : ''))
-          + (strokeWidth === null ? '' : ';stroke-width:' + strokeWidth)
-        const displayText = edge.labels.length === 0
-          ? ''
-          : (mode === 'number' ? labelForEdge(edge.labels) : edge.labels.join(' / '))
-        const displayLines = displayText === '' ? [] : capLabelLines(wrapLabel(displayText, mode === 'number' ? 12 : 26), 5)
-        lineParts.push('<g class="vfsm-edge' + (related ? ' is-related' : '')
-          + '" data-edge="' + edgeIndex + '">')
-        lineParts.push('<path class="vfsm-edge-hit" d="' + edge.path + '"/>')
-        lineParts.push('<path class="vfsm-edge-line" style="' + lineStyle + '" d="' + edge.path + '"/>')
-        lineParts.push('<path class="vfsm-arrow" style="fill:' + edgeColor + '" d="' + edge.arrow
-          + '"><title>' + escapeXml(edge.title) + '</title></path>')
-        if (displayLines.length > 0) {
-          const textWidth = Math.max(...displayLines.map(line => estimateTextWidth(line, 11)))
-          const boxWidth = textWidth + 12
-          const boxHeight = displayLines.length * 14 + 6
-          const boxX = edge.labelX - boxWidth / 2
-          const boxY = edge.labelY - boxHeight / 2
-          lineParts.push('<rect class="vfsm-label-rect' + (mode === 'number' ? ' is-number' : '')
-            + '" x="' + boxX.toFixed(1) + '" y="' + boxY.toFixed(1)
-            + '" width="' + boxWidth.toFixed(1) + '" height="' + boxHeight.toFixed(1) + '" rx="5"/>')
-          const startY = boxY + 12
-          displayLines.forEach((line, lineIndex) => {
-            lineParts.push('<text class="vfsm-label-text" style="fill:' + edgeColor + '" x="'
-              + edge.labelX.toFixed(1) + '" y="' + (startY + lineIndex * 14).toFixed(1)
-              + '" text-anchor="middle">' + escapeXml(line) + '</text>')
-          })
-        }
-        lineParts.push('</g>')
+        if (isSelectedEdge(edge)) return
+        lineParts.push(renderEdge(edge, edgeIndex))
       })
       lineParts.push('</g>')
       lineParts.push('<g class="vfsm-nodes">')
       for (const node of diagram.nodes) {
         const classes = 'vfsm-node' + (node.reset ? ' is-reset' : '') + (node.name === selected ? ' is-selected' : '')
+          + (pendingStates.indexOf(node.name) >= 0 ? ' is-pending' : '')
         lineParts.push('<g class="' + classes + '" data-state="' + escapeXml(node.name) + '">')
         lineParts.push('<rect class="vfsm-node-rect" x="' + node.x.toFixed(1) + '" y="' + node.y.toFixed(1)
           + '" width="' + node.width.toFixed(1) + '" height="' + node.height.toFixed(1) + '" rx="10"/>')
@@ -2550,6 +4251,68 @@ window.__ModuleLoader__.load({
         lineParts.push('</g>')
       }
       lineParts.push('</g>')
+      if (diagram.edges.some(edge => isSelectedEdge(edge))) {
+        // The selected edge is painted above boxes and other edges so its line
+        // and label stay easy to grab.
+        lineParts.push('<g class="vfsm-edges vfsm-edges-top">')
+        diagram.edges.forEach((edge, edgeIndex) => {
+          if (isSelectedEdge(edge)) lineParts.push(renderEdge(edge, edgeIndex))
+        })
+        lineParts.push('</g>')
+      }
+      const guardLabelParts = []
+      for (const guard of startGuards) {
+        if (guard === null || guard === undefined || guard.label === null || guard.label === undefined) continue
+        const label = guard.label
+        const lines = Array.isArray(label.lines) ? label.lines : []
+        if (lines.length === 0) continue
+        const boxX = label.x - label.rect.width / 2
+        const boxY = label.y - label.rect.height / 2
+        guardLabelParts.push('<g class="vfsm-guard-label">')
+        guardLabelParts.push('<rect class="vfsm-guard-label-rect" x="' + boxX.toFixed(1) + '" y="' + boxY.toFixed(1)
+          + '" width="' + label.rect.width.toFixed(1) + '" height="' + label.rect.height.toFixed(1) + '" rx="5"/>')
+        lines.forEach((line, lineIndex) => {
+          guardLabelParts.push('<text class="vfsm-guard-label-text" x="' + label.x.toFixed(1)
+            + '" y="' + (boxY + 12 + lineIndex * 14).toFixed(1) + '" text-anchor="middle">'
+            + escapeXml(line) + '</text>')
+        })
+        guardLabelParts.push('</g>')
+      }
+      if (guardLabelParts.length > 0) {
+        lineParts.push('<g class="vfsm-guard-labels">')
+        for (const part of guardLabelParts) lineParts.push(part)
+        lineParts.push('</g>')
+      }
+      if (previewLinks.length > 0) {
+        const previewParts = []
+        for (const link of previewLinks) {
+          const source = diagram.nodes.find(node => node.name === link.from)
+          const target = diagram.nodes.find(node => node.name === link.to)
+          if (source === undefined || target === undefined) continue
+          if (source === target) {
+            const centerX = source.x + source.width / 2
+            const start = { x: centerX - source.width * 0.24, y: source.y }
+            const end = { x: centerX + source.width * 0.24, y: source.y }
+            const apex = { x: centerX, y: source.y - 52 }
+            previewParts.push('<path class="vfsm-preview-line" d="M' + start.x.toFixed(1) + ',' + start.y.toFixed(1)
+              + ' Q' + apex.x.toFixed(1) + ',' + apex.y.toFixed(1) + ' ' + end.x.toFixed(1) + ',' + end.y.toFixed(1) + '"/>')
+            previewParts.push('<path class="vfsm-preview-arrow" d="' + arrowHead(end, end.x - apex.x, end.y - apex.y) + '"/>')
+            continue
+          }
+          const sourceCenter = { x: source.x + source.width / 2, y: source.y + source.height / 2 }
+          const targetCenter = { x: target.x + target.width / 2, y: target.y + target.height / 2 }
+          const start = boxAnchor(source, targetCenter)
+          const end = boxAnchor(target, sourceCenter)
+          previewParts.push('<path class="vfsm-preview-line" d="M' + start.x.toFixed(1) + ',' + start.y.toFixed(1)
+            + ' L' + end.x.toFixed(1) + ',' + end.y.toFixed(1) + '"/>')
+          previewParts.push('<path class="vfsm-preview-arrow" d="' + arrowHead(end, end.x - start.x, end.y - start.y) + '"/>')
+        }
+        if (previewParts.length > 0) {
+          lineParts.push('<g class="vfsm-preview-links">')
+          for (const part of previewParts) lineParts.push(part)
+          lineParts.push('</g>')
+        }
+      }
       if (legendVisible) {
         lineParts.push('<g class="vfsm-legend" transform="translate(0,' + diagram.height + ')">')
         lineParts.push('<line class="vfsm-legend-rule" x1="18" y1="0.5" x2="' + (diagram.width - 18) + '" y2="0.5"/>')
@@ -2634,7 +4397,7 @@ window.__ModuleLoader__.load({
       download: 'Download SVG',
       table: 'State table',
       hideTable: 'Hide table',
-      selectHint: 'Click a state to highlight it; drag a box to move it; click an edge to switch its label and edit its style; drag an edge to bend its route; drag an edge endpoint to move its connection point; drag the label itself to slide it along the edge.',
+      selectHint: 'Click a state to highlight it; drag a box to move it; click an edge to switch its label and edit its style; drag an edge to bend its route; drag an edge endpoint to move its connection point; drag the label itself to slide it along the edge. Select an edge and press U to detach it, click a new target and press C to connect; Delete removes the selected edge or state.',
       warning: 'Warning',
       noCode: 'Paste Verilog code to see its state machine.',
       hintNoCase: 'Module {module} has state register {state}, but no case-based FSM was found (only case style is supported).',
@@ -2655,6 +4418,7 @@ window.__ModuleLoader__.load({
       stateReg: 'State register',
       clockName: 'Clock',
       resetName: 'Reset (active low)',
+      colIndex: '#',
       colFrom: 'From',
       colCond: 'Condition',
       colTo: 'To',
@@ -2673,6 +4437,52 @@ window.__ModuleLoader__.load({
       tableEmpty: 'Add at least one transition to generate Verilog.',
       tableMultiFsmWarn: 'This module contains several FSMs. Editing the table regenerates this whole module from the selected FSM; back up the file first if the other FSMs must be kept.',
       labelNumber: 'Condition numbers',
+      starLayout: 'Star layout',
+      starLayoutHint: 'Place the state with the most connections at the center; the rest ring outward by connection count (reset is not counted)',
+      addState: 'Add state',
+      addLink: 'New connection',
+      conditionText: 'Condition text',
+      conditionPlaceholder: 'Empty = unconditional',
+      disconnectEdge: 'Disconnect (U)',
+      deleteEdge: 'Delete edge',
+      regenerateEdge: 'Regenerate route',
+      stateBox: 'State box',
+      stateName: 'State name',
+      deleteState: 'Delete state',
+      newLinkTitle: 'New connection',
+      relinkTitle: 'Reconnect edge',
+      linkSource: 'Pick source',
+      linkTarget: 'Pick target',
+      commitLink: 'Connect (C)',
+      commitLinkEnter: 'Connect (Enter)',
+      cancelLink: 'Cancel (Esc)',
+      linkHint: 'Click the source and target state boxes; the condition box appears after both are picked.',
+      priorityLabel: 'Priority',
+      newLinkConditionHint: 'Type the branch condition (use / for several; empty = else), then press Enter or click Connect.',
+      relinkHint: 'Pick the new target state, then press C or click Connect. Esc cancels.',
+      editEmpty: 'Could not generate a valid state machine.',
+      cannotDeleteLastState: 'Keep at least one state.',
+      linkNeedTarget: 'Pick both a source and a target state first.',
+      linkStateMissing: 'The source or target state no longer exists.',
+      finishLinkFirst: 'Finish or cancel the pending connection first.',
+      addPriorityReset: 'Add reset/set',
+      priorityConditionPlaceholder: 'e.g. a or !rst_n',
+      priorityTargetState: 'Target state',
+      priorityMoveHint: 'Drag the arrow onto another state or pick a target state. Changes regenerate the Verilog module.',
+      priorityPickTarget: 'Click a target state box',
+      priorityAddHint: 'Pick a target state, enter the condition, then press Enter or click Add.',
+      priorityConditionMissing: 'Enter a condition for the reset/set branch.',
+      priorityExists: 'A reset/set branch with this condition already exists.',
+      priorityDelete: 'Delete reset/set',
+      resetArrowDeleteUnsupported: 'Deleting the hardware reset arrow is not supported; move it to another state instead.',
+      finishGuardFirst: 'Finish or cancel the pending reset/set branch first.',
+      resetCondition: 'Reset condition',
+      applyCondition: 'Apply (Enter)',
+      allEdgeShapes: 'All edge shapes',
+      allEdgeShapesHint: 'Change every edge in all diagrams and clear manual box, route, connection and label positions, then re-layout and re-route by the current rules.',
+      edgeShapeMixed: 'Mixed',
+      fallbackConflict: 'Only one unconditional else branch is allowed per state; add a condition or remove the existing one first.',
+      edgeExists: 'An edge to this target already exists; edit its condition instead.',
       fullscreen: 'Fullscreen',
       resetRoutes: 'Reset edge routes',
       undoRoute: 'Undo last edge',
@@ -2745,7 +4555,7 @@ window.__ModuleLoader__.load({
       download: '下载 SVG',
       table: '状态表',
       hideTable: '收起状态表',
-      selectHint: '点击状态高亮；拖动状态框移动位置；点击连线切换编号/文字并打开样式面板；拖动连线弯折走线；拖动线端点调整连接点；拖动标签可沿连线滑动。',
+      selectHint: '点击状态高亮；拖动状态框移动位置；点击连线切换编号/文字并打开样式面板；拖动连线弯折走线；拖动线端点调整连接点；拖动标签可沿连线滑动。选中连线按 U 解除连接，点击新目标后按 C 建立连接；Delete 删除选中的连线或状态。',
       warning: '警告',
       noCode: '粘贴 Verilog 代码后即可看到状态机图。',
       hintNoCase: '模块 {module} 检测到状态寄存器 {state}，但没有找到 case 状态机（当前仅支持 case 写法）。',
@@ -2766,6 +4576,7 @@ window.__ModuleLoader__.load({
       stateReg: '状态寄存器',
       clockName: '时钟',
       resetName: '复位（低有效）',
+      colIndex: '#',
       colFrom: '当前状态',
       colCond: '条件',
       colTo: '下一状态',
@@ -2784,6 +4595,52 @@ window.__ModuleLoader__.load({
       tableEmpty: '至少添加一条跳转才能生成 Verilog。',
       tableMultiFsmWarn: '当前模块包含多个状态机；编辑表格并切回代码时会用当前状态机重新生成整个模块，如需保留同模块其它状态机请先备份。',
       labelNumber: '条件编号',
+      starLayout: '恒星布局',
+      starLayoutHint: '连接数最多的状态居中，其余按连接数从内到外环绕分布（复位连线不计入）',
+      addState: '添加状态',
+      addLink: '新建连线',
+      conditionText: '条件文字',
+      conditionPlaceholder: '留空表示无条件',
+      disconnectEdge: '解除连接 (U)',
+      deleteEdge: '删除连线',
+      regenerateEdge: '重新生成连线',
+      stateBox: '状态框',
+      stateName: '状态名',
+      deleteState: '删除状态',
+      newLinkTitle: '新建连线',
+      relinkTitle: '重新连接',
+      linkSource: '选择起点',
+      linkTarget: '选择终点',
+      commitLink: '建立连接 (C)',
+      commitLinkEnter: '建立连接 (Enter)',
+      cancelLink: '取消 (Esc)',
+      linkHint: '点击状态框选择起点和终点，选好后会弹出条件输入框。',
+      priorityLabel: '优先',
+      newLinkConditionHint: '填写跳转条件（多条用 / 分隔，留空表示无条件 else），按 Enter 或点「建立连接」。',
+      relinkHint: '点击新的目标状态，然后按 C 或点「建立连接」；Esc 取消。',
+      editEmpty: '无法生成有效的状态机。',
+      cannotDeleteLastState: '至少保留一个状态。',
+      linkNeedTarget: '请先选择起点和终点。',
+      linkStateMissing: '起点或终点状态已不存在。',
+      finishLinkFirst: '请先完成或取消当前连线。',
+      addPriorityReset: '添加复位/置位',
+      priorityConditionPlaceholder: '例如 a 或 !rst_n',
+      priorityTargetState: '目标状态',
+      priorityMoveHint: '可拖动箭头到其它状态，或直接选择目标状态；修改会同步改写 Verilog 模块。',
+      priorityPickTarget: '点击目标状态框',
+      priorityAddHint: '先点击目标状态框，再填写条件，按 Enter 或点「添加」。',
+      priorityConditionMissing: '请填写复位/置位分支的条件。',
+      priorityExists: '已存在相同条件的复位/置位分支。',
+      priorityDelete: '删除复位/置位',
+      resetArrowDeleteUnsupported: '暂不支持删除硬件复位箭头，可把它移动到其它状态。',
+      finishGuardFirst: '请先完成或取消当前的复位/置位添加。',
+      resetCondition: '复位条件',
+      applyCondition: '应用 (Enter)',
+      allEdgeShapes: '全部线型',
+      allEdgeShapesHint: '一键修改所有状态机的连线类型，并清除手动框位置、走线、连接点和标签位置，按当前规则重新布局布线。',
+      edgeShapeMixed: '混合',
+      fallbackConflict: '同一状态只能有一个无条件 else 分支；请先给已有分支添加条件或删除它。',
+      edgeExists: '到该目标的连线已存在，请直接编辑它的条件。',
       fullscreen: '全屏',
       resetRoutes: '重置连线',
       undoRoute: '撤销上一条连线',
@@ -2915,6 +4772,15 @@ html[data-platform='darwin'] .vfsm-page { padding-top: var(--dsh-frame-top-clear
 .vfsm-view-head { gap: 8px; height: auto; min-height: 40px; padding-top: 4px; padding-bottom: 4px; flex-wrap: wrap; }
 .vfsm-view-title { display: flex; align-items: center; gap: 8px; min-width: 0; flex-wrap: wrap; }
 .vfsm-tools { display: flex; align-items: center; gap: 6px; flex: none; flex-wrap: wrap; }
+.vfsm-all-shapes { display: inline-flex; align-items: center; gap: 4px; }
+.vfsm-select {
+  height: 26px; padding: 0 6px; border: 1px solid var(--dsw-alias-border-l1); border-radius: 7px;
+  background: var(--dsw-alias-bg-base); color: var(--dsw-alias-label-primary);
+  font-family: inherit; font-size: 11px; outline: none;
+}
+.vfsm-select:focus { border-color: var(--dsw-alias-brand-primary); }
+.vfsm-guard-edit .vfsm-guard-input { width: 180px; }
+.vfsm-guard-edit .vfsm-guard-target { min-width: 96px; }
 .vfsm-zoom { min-width: 42px; text-align: center; font-variant-numeric: tabular-nums; }
 .vfsm-meta {
   display: flex; align-items: center; flex-wrap: wrap; gap: 6px;
@@ -2937,6 +4803,8 @@ html[data-platform='darwin'] .vfsm-page { padding-top: var(--dsh-frame-top-clear
   cursor: grab; touch-action: none; user-select: none;
 }
 .vfsm-canvas:active { cursor: grabbing; }
+.vfsm-canvas:focus { outline: none; }
+.vfsm-canvas:focus-visible { outline: 2px solid var(--dsw-alias-brand-primary); outline-offset: -2px; }
 .vfsm-canvas-inner { position: absolute; top: 0; left: 0; transform-origin: 0 0; }
 .vfsm-canvas-inner svg { display: block; }
 .vfsm-empty {
@@ -2985,8 +4853,9 @@ html[data-platform='darwin'] .vfsm-page { padding-top: var(--dsh-frame-top-clear
 .vfsm-input { height: 26px; padding: 0 8px; border: 1px solid var(--dsw-alias-border-l1); border-radius: 7px; background: var(--dsw-alias-bg-base); color: var(--dsw-alias-label-primary); font-family: inherit; font-size: 12px; outline: none; min-width: 0; }
 .vfsm-input:focus { border-color: var(--dsw-alias-brand-primary); }
 .vfsm-rows { display: flex; flex-direction: column; gap: 4px; }
-.vfsm-row { display: grid; grid-template-columns: minmax(0, 1fr) minmax(0, 1.3fr) minmax(0, 1fr) 26px; gap: 4px; align-items: center; }
+.vfsm-row { display: grid; grid-template-columns: 26px minmax(0, 1fr) minmax(0, 1.3fr) minmax(0, 1fr) 26px; gap: 4px; align-items: center; }
 .vfsm-row-head { font-size: 11px; color: var(--dsw-alias-label-secondary); padding: 0 1px; }
+.vfsm-row-index { font-size: 11px; color: var(--dsw-alias-label-secondary); font-variant-numeric: tabular-nums; text-align: right; padding-right: 2px; }
 .vfsm-icon-btn { width: 26px; height: 26px; border: 1px solid var(--dsw-alias-border-l1); border-radius: 7px; background: transparent; color: var(--dsw-alias-label-secondary); cursor: pointer; font-size: 14px; line-height: 1; }
 .vfsm-icon-btn:hover { color: var(--dsw-alias-state-error-primary); border-color: var(--dsw-alias-state-error-primary); }
 .vfsm-row-actions { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; }
@@ -3010,6 +4879,12 @@ html[data-platform='darwin'] .vfsm-page { padding-top: var(--dsh-frame-top-clear
 }
 .vfsm-edge-style-title { font-weight: 600; color: var(--dsw-alias-label-primary); margin-right: 4px; }
 .vfsm-edge-style-label { color: var(--dsw-alias-label-secondary); }
+.vfsm-edge-input { min-width: 160px; flex: 1 1 160px; max-width: 360px; }
+.vfsm-state-input { min-width: 110px; max-width: 220px; }
+.vfsm-link-path { font-weight: 600; color: var(--dsw-alias-label-primary); }
+.vfsm-link-edit { gap: 8px; }
+.vfsm-link-edit .vfsm-hint { flex: 1 1 180px; white-space: normal; overflow: visible; text-overflow: clip; }
+.vfsm-edit-note { color: var(--dsw-alias-state-warn-primary); font-size: 11px; }
 .vfsm-swatches { display: inline-flex; align-items: center; gap: 4px; }
 .vfsm-swatch {
   width: 16px; height: 16px; padding: 0; border-radius: 50%;
@@ -3217,7 +5092,27 @@ body[data-ds-dark-theme] .vfsm-page {
           .trim()
         rows.push({ fromRaw, toRaw, condition })
       }
-      if (rows.length === 0) return { code: '', states: [], warnings: ['empty'], empty: true }
+      const declaredStates = Array.isArray(model.states)
+        ? model.states
+          .map(name => String(name === undefined || name === null ? '' : name).trim())
+          .filter(name => name !== '')
+        : []
+      const resetEnabled = model.resetEnabled !== false
+      const priorityResets = []
+      for (const guard of Array.isArray(model.priorityResets) ? model.priorityResets : []) {
+        if (guard === undefined || guard === null) continue
+        const condition = stripConditionComments(String(guard.condition === undefined || guard.condition === null ? '' : guard.condition))
+          .replace(/\s+/g, ' ')
+          .trim()
+          .replace(/^if\s+/i, '')
+          .replace(/;\s*$/, '')
+          .replace(/\s+\)/g, ')')
+          .trim()
+        const targetRaw = String(guard.state === undefined || guard.state === null ? '' : guard.state).trim()
+        if (condition === '' || targetRaw === '') continue
+        priorityResets.push({ condition, targetRaw })
+      }
+      if (rows.length === 0 && declaredStates.length === 0) return { code: '', states: [], warnings: ['empty'], empty: true }
 
       // Emitted symbols must be unique; conditions are rewritten to match.
       const used = new Set(['state_next', 'state_out'])
@@ -3240,7 +5135,7 @@ body[data-ds-dark-theme] .vfsm-page {
       const moduleName = unique(sanitizeIdentifier(model.moduleName, 'fsm_generated'), '_m')
       const stateVar = assignField(model.stateVar, 'state_current', '_v')
       const clock = assignField(model.clock, 'clk', '_c')
-      const reset = assignField(model.reset, 'rst_n', '_r')
+      const reset = resetEnabled ? assignField(model.reset, 'rst_n', '_r') : null
 
       const stateNameForRaw = new Map()
       const stateOrder = []
@@ -3262,10 +5157,15 @@ body[data-ds-dark-theme] .vfsm-page {
         if (String(raw).trim() !== name) rawToName.set(String(raw).trim(), name)
         return name
       }
+      // Diagram edits may keep states that have no transitions yet; preload
+      // them in their declared order so reset-state order and localparams stay
+      // stable even when the table has no rows for them.
+      for (const raw of declaredStates) stateName(raw)
       for (const row of rows) {
         row.from = stateName(row.fromRaw)
         row.to = stateName(row.toRaw)
       }
+      for (const guard of priorityResets) guard.target = stateName(guard.targetRaw)
 
       // A condition calling an undeclared function cannot be emitted as a
       // call; keep the call's name as an opaque input port instead.
@@ -3299,17 +5199,21 @@ body[data-ds-dark-theme] .vfsm-page {
       for (const row of rows) {
         if (row.condition !== '') row.condition = rewriteFunctionCalls(row.condition)
       }
+      for (const guard of priorityResets) guard.condition = rewriteFunctionCalls(guard.condition)
 
       // Condition signals plus inferred widths.
       const reservedRaw = new Set(['state_next', 'state_out', 'state_out'])
-      for (const raw of [String(model.stateVar ?? ''), String(model.clock ?? ''), String(model.reset ?? '')]) {
+      const reservedFields = [String(model.stateVar ?? ''), String(model.clock ?? '')]
+      if (resetEnabled) reservedFields.push(String(model.reset ?? ''))
+      for (const raw of reservedFields) {
         const trimmed = raw.trim()
         if (trimmed !== '') reservedRaw.add(trimmed)
       }
       for (const raw of stateNameForRaw.keys()) reservedRaw.add(String(raw).trim())
       const signalOrder = []
       const signalWidths = new Map()
-      for (const row of rows) {
+      const conditionEntries = rows.concat(priorityResets)
+      for (const row of conditionEntries) {
         if (row.condition === '') continue
         const tokens = tokenize(row.condition)
         for (let index = 0; index < tokens.length; index += 1) {
@@ -3337,7 +5241,7 @@ body[data-ds-dark-theme] .vfsm-page {
         warnings.push({ code: 'warnConditionFunction', params: { name } })
       }
       const conditionKeywords = []
-      for (const row of rows) {
+      for (const row of conditionEntries) {
         if (row.condition === '') continue
         for (const token of tokenize(row.condition)) {
           if (token.type === 'id' && VERILOG_KEYWORDS.has(token.value)
@@ -3363,13 +5267,13 @@ body[data-ds-dark-theme] .vfsm-page {
         if (name !== raw) rawToName.set(raw, name)
         signals.push({ name, width: signalWidths.get(raw) })
       }
-      for (const row of rows) row.condition = rewriteCondition(row.condition, rawToName)
+      for (const row of conditionEntries) row.condition = rewriteCondition(row.condition, rawToName)
 
       const width = Math.max(1, Math.ceil(Math.log2(Math.max(2, stateOrder.length))))
       const range = '[' + (width - 1) + ':0]'
       const portLines = []
       portLines.push('  input  wire ' + clock)
-      portLines.push('  input  wire ' + reset)
+      if (resetEnabled) portLines.push('  input  wire ' + reset)
       for (const signal of signals) {
         portLines.push('  input  wire ' + (signal.width > 1 ? '[' + (signal.width - 1) + ':0] ' : '') + signal.name)
       }
@@ -3395,40 +5299,61 @@ body[data-ds-dark-theme] .vfsm-page {
       lines.push('')
       lines.push('  assign state_out = ' + stateVar + ';')
       lines.push('')
-      lines.push('  always @(posedge ' + clock + ' or negedge ' + reset + ') begin')
-      lines.push('    if (!' + reset + ') begin')
-      lines.push('      ' + stateVar + ' <= ' + stateOrder[0] + ';')
-      lines.push('    end else begin')
-      lines.push('      ' + stateVar + ' <= state_next;')
-      lines.push('    end')
-      lines.push('  end')
+      if (resetEnabled) {
+        lines.push('  always @(posedge ' + clock + ' or negedge ' + reset + ') begin')
+        lines.push('    if (!' + reset + ') begin')
+        lines.push('      ' + stateVar + ' <= ' + stateOrder[0] + ';')
+        lines.push('    end else begin')
+        lines.push('      ' + stateVar + ' <= state_next;')
+        lines.push('    end')
+        lines.push('  end')
+      } else {
+        lines.push('  always @(posedge ' + clock + ') begin')
+        lines.push('    ' + stateVar + ' <= state_next;')
+        lines.push('  end')
+      }
       lines.push('')
       lines.push('  always @(*) begin')
-      lines.push('    state_next = ' + stateVar + ';')
-      lines.push('    case (' + stateVar + ')')
+      const caseLines = []
       for (const state of stateOrder) {
         const outgoing = grouped.get(state) === undefined ? [] : grouped.get(state)
-        lines.push('      ' + state + ': begin')
+        caseLines.push('      ' + state + ': begin')
         if (outgoing.length === 0) {
-          lines.push('        // no outgoing transition: stay here')
+          caseLines.push('        // no outgoing transition: stay here')
         } else {
           const conditional = outgoing.filter(row => row.condition !== '')
           const unconditional = outgoing.filter(row => row.condition === '')
           const fallback = unconditional.length === 0 ? null : unconditional[unconditional.length - 1]
           if (conditional.length === 0) {
-            lines.push('        state_next = ' + fallback.to + ';')
+            caseLines.push('        state_next = ' + fallback.to + ';')
           } else {
             conditional.forEach((row, index) => {
               const prefix = index === 0 ? '        if (' : '        else if ('
-              lines.push(prefix + row.condition + ') state_next = ' + row.to + ';')
+              caseLines.push(prefix + row.condition + ') state_next = ' + row.to + ';')
             })
-            if (fallback !== null) lines.push('        else state_next = ' + fallback.to + ';')
+            if (fallback !== null) caseLines.push('        else state_next = ' + fallback.to + ';')
           }
         }
-        lines.push('      end')
+        caseLines.push('      end')
       }
-      lines.push('      default: state_next = ' + stateVar + ';')
-      lines.push('    endcase')
+      caseLines.push('      default: state_next = ' + stateVar + ';')
+      if (priorityResets.length > 0) {
+        priorityResets.forEach((guard, index) => {
+          const prefix = index === 0 ? '    if (' : '    else if ('
+          lines.push(prefix + guard.condition + ') state_next = ' + guard.target + ';')
+        })
+        lines.push('    else begin')
+        lines.push('      state_next = ' + stateVar + ';')
+        lines.push('      case (' + stateVar + ')')
+        for (const line of caseLines) lines.push('  ' + line)
+        lines.push('      endcase')
+        lines.push('    end')
+      } else {
+        lines.push('    state_next = ' + stateVar + ';')
+        lines.push('    case (' + stateVar + ')')
+        for (const line of caseLines) lines.push(line)
+        lines.push('    endcase')
+      }
       lines.push('  end')
       lines.push('')
       lines.push('endmodule')
@@ -3590,13 +5515,135 @@ body[data-ds-dark-theme] .vfsm-page {
       return styles
     }
 
-    /** Per-edge label mode: a per-edge override wins over the global switch. */
-    function edgeModeMap(fsm, numbering, overrides) {
+    /** Labels shown on an edge in text mode: priority prefix for lower branches. */
+    function edgeDisplayLabels(transition, numbers) {
+      const labels = Array.isArray(transition.labels) ? transition.labels : []
+      const priorities = Array.isArray(transition.labelPriorities) ? transition.labelPriorities : []
+      const rowNumbers = numbers !== undefined && numbers !== null ? numbers : null
+      if (labels.length > 0) {
+        return labels.map((label, index) => {
+          const priority = priorities[index]
+          if (priority !== undefined && priority > 1) {
+            const row = rowNumbers !== null && Array.isArray(rowNumbers.numbers) ? rowNumbers.numbers[index] : undefined
+            const number = row === undefined ? priority : row
+            return label === '' ? String(number) : number + ': ' + label
+          }
+          return label
+        })
+      }
+      if (transition.unconditionalPriority !== undefined && transition.unconditionalPriority > 1) {
+        const row = rowNumbers !== null && rowNumbers.fallback !== undefined ? rowNumbers.fallback : undefined
+        return [String(row === undefined ? transition.unconditionalPriority : row)]
+      }
+      return []
+    }
+
+    /** True when the text shown for this edge would wrap to several lines. */
+    function edgeTextTooLong(transition, numbers) {
+      const text = edgeDisplayLabels(transition, numbers).join(' / ')
+      return text !== '' && wrapLabel(text, 20).length > 1
+    }
+
+    /**
+     * Flatten an FSM into transition-table rows in branch-priority order.
+     * Rows keep their transition reference so numbering can map each edge
+     * label to the table row index used by the diagram.
+     */
+    function branchRowsFromFsm(fsm) {
+      const bySource = new Map()
+      const sourceOrder = []
+      for (const transition of fsm.transitions) {
+        if (!bySource.has(transition.from)) {
+          bySource.set(transition.from, [])
+          sourceOrder.push(transition.from)
+        }
+        bySource.get(transition.from).push(transition)
+      }
+      const rows = []
+      for (const from of sourceOrder) {
+        const entries = []
+        let order = 0
+        for (const transition of bySource.get(from)) {
+          const labels = Array.isArray(transition.labels) ? transition.labels : []
+          if (labels.length === 0) {
+            entries.push({
+              from,
+              to: transition.to,
+              rawCond: '',
+              transition,
+              labelIndex: -1,
+              fallback: true,
+              priority: transition.unconditionalPriority === undefined ? Infinity : transition.unconditionalPriority,
+              preShortened: true,
+              order: order++,
+            })
+          } else {
+            const priorities = Array.isArray(transition.labelPriorities) ? transition.labelPriorities : []
+            const preShortened = Array.isArray(transition.labelPriorities)
+            labels.forEach((label, index) => {
+              entries.push({
+                from,
+                to: transition.to,
+                rawCond: label,
+                transition,
+                labelIndex: index,
+                fallback: false,
+                priority: priorities[index] === undefined ? index + 1 : priorities[index],
+                preShortened,
+                order: order++,
+              })
+            })
+          }
+        }
+        entries.sort((left, right) => {
+          // An unconditional fallback is the final branch of an if/else
+          // chain, so a newly added conditional branch must sort ahead of it
+          // even when its placeholder priority was larger.
+          const leftKind = left.kind === 'unconditional' ? 1 : 0
+          const rightKind = right.kind === 'unconditional' ? 1 : 0
+          if (leftKind !== rightKind) return leftKind - rightKind
+          const leftPriority = Number.isFinite(left.priority) ? left.priority : Number.MAX_SAFE_INTEGER
+          const rightPriority = Number.isFinite(right.priority) ? right.priority : Number.MAX_SAFE_INTEGER
+          return (leftPriority - rightPriority) || (left.order - right.order)
+        })
+        const inherited = []
+        for (const entry of entries) {
+          let condition = entry.rawCond
+          if (condition !== '' && entry.preShortened !== true) {
+            condition = shortenTableCondition(condition, inherited)
+          }
+          if (condition !== '') inherited.push(condition)
+          rows.push({
+            from: entry.from,
+            to: entry.to,
+            cond: condition,
+            priority: entry.priority,
+            transition: entry.transition,
+            labelIndex: entry.labelIndex,
+            fallback: entry.fallback,
+          })
+        }
+      }
+      return rows
+    }
+
+    /** Per-edge label mode: an override wins; long conditions default to numbers. */
+    function edgeModeMap(fsm, numbering, overrides, numberingInfo) {
+      const info = numberingInfo === undefined || numberingInfo === null ? buildConditionNumbering(fsm) : numberingInfo
       const modes = {}
       for (const transition of fsm.transitions) {
         const key = transitionKey(transition.from, transition.to)
         const override = overrides[fsm.id + '\u0000' + key]
-        modes[key] = override === undefined ? (numbering ? 'number' : 'text') : override
+        if (override === 'number' || override === 'text') {
+          modes[key] = override
+        } else if (numbering) {
+          modes[key] = 'number'
+        } else {
+          modes[key] = edgeTextTooLong(transition, {
+            numbers: info.edgeNumbers[key],
+            fallback: info.fallbackNumbers[key],
+          }) ? 'number' : 'text'
+        }
       }
       return modes
     }
@@ -3611,6 +5658,46 @@ body[data-ds-dark-theme] .vfsm-page {
         offsets[transitionKey(transition.from, transition.to)] = { x: value.x || 0, y: value.y || 0 }
       }
       return offsets
+    }
+
+    /** Stable layout key for a reset arrow or a priority reset/set branch. */
+    function guardKeyFor(guard) {
+      return guard.kind === 'reset' ? 'reset' : 'p' + guard.index
+    }
+
+    /** Keep only meaningful fields of one reset/set arrow layout override. */
+    function normalizeGuardLayoutEntry(value) {
+      if (value === undefined || value === null) return null
+      const entry = {}
+      if (typeof value.toAngle === 'number' && Number.isFinite(value.toAngle)) entry.toAngle = value.toAngle
+      if (value.startOffset !== undefined && value.startOffset !== null
+        && Number.isFinite(value.startOffset.x) && Number.isFinite(value.startOffset.y)
+        && (Math.abs(value.startOffset.x) > 0.01 || Math.abs(value.startOffset.y) > 0.01)) {
+        entry.startOffset = { x: value.startOffset.x, y: value.startOffset.y }
+      }
+      if (value.routeOffset !== undefined && value.routeOffset !== null
+        && Number.isFinite(value.routeOffset.x) && Number.isFinite(value.routeOffset.y)
+        && (Math.abs(value.routeOffset.x) > 0.01 || Math.abs(value.routeOffset.y) > 0.01)) {
+        entry.routeOffset = { x: value.routeOffset.x, y: value.routeOffset.y }
+      }
+      return Object.keys(entry).length > 0 ? entry : null
+    }
+
+    /** Manual geometry for reset/set arrows of one FSM, keyed by guardKey. */
+    function guardLayoutMap(fsm, overrides) {
+      const layouts = {}
+      const keys = []
+      if (fsm.resetState !== null && fsm.resetState !== undefined) keys.push('reset')
+      const guards = Array.isArray(fsm.priorityResets) ? fsm.priorityResets : []
+      guards.forEach((guard, index) => {
+        if (guard !== null && guard !== undefined) keys.push('p' + index)
+      })
+      const source = overrides === undefined || overrides === null ? {} : overrides
+      for (const key of keys) {
+        const entry = normalizeGuardLayoutEntry(source[fsm.id + '\u0000' + key])
+        if (entry !== null) layouts[key] = entry
+      }
+      return layouts
     }
 
     /** Manual node positions for one FSM, keyed by state name. */
@@ -3655,29 +5742,43 @@ body[data-ds-dark-theme] .vfsm-page {
       return placements
     }
 
-    /** Legend rows for the conditions whose edges currently show numbers. */
+    /** Legend rows for the branches whose edges currently show numbers. */
     function legendForEdgeModes(fsm, numbering, modes) {
-      const used = new Set()
-      for (const transition of fsm.transitions) {
-        if (modes[transitionKey(transition.from, transition.to)] !== 'number') continue
-        for (const label of transition.labels) used.add(label)
-      }
-      return numbering.legend.filter(item => used.has(item.label))
+      return numbering.legend.filter(item => modes[item.edgeKey] === 'number')
     }
 
-    /** Number every distinct transition condition and build the legend rows. */
+    /**
+     * Number transition-table condition rows. Each row gets its 1-based table
+     * index, so a number on the diagram points at the same row in the table.
+     */
     function buildConditionNumbering(fsm) {
+      const rows = branchRowsFromFsm(fsm)
       const numberMap = {}
       const legend = []
-      for (const transition of fsm.transitions) {
-        for (const label of transition.labels) {
-          if (numberMap[label] === undefined) {
-            numberMap[label] = legend.length + 1
-            legend.push({ number: numberMap[label], label })
-          }
+      const edgeNumbers = {}
+      const fallbackNumbers = {}
+      rows.forEach((row, index) => {
+        const number = index + 1
+        const key = transitionKey(row.from, row.to)
+        legend.push({
+          number,
+          label: row.cond === '' ? 'else' : row.cond,
+          from: row.from,
+          to: row.to,
+          edgeKey: key,
+          labelIndex: row.labelIndex,
+          fallback: row.fallback,
+          priority: row.priority,
+        })
+        if (row.fallback) {
+          fallbackNumbers[key] = number
+          return
         }
-      }
-      return { numberMap, legend }
+        if (edgeNumbers[key] === undefined) edgeNumbers[key] = []
+        edgeNumbers[key][row.labelIndex] = number
+        if (numberMap[row.cond] === undefined) numberMap[row.cond] = number
+      })
+      return { numberMap, legend, edgeNumbers, fallbackNumbers }
     }
 
     /** Drop higher-priority conditions repeated (negated) in a lower branch. */
@@ -3711,25 +5812,23 @@ body[data-ds-dark-theme] .vfsm-page {
 
     /** Convert one FSM model back into the editable transition table. */
     function tableFromFsm(fsm) {
-      const rows = []
-      const inheritedByFrom = new Map()
-      for (const transition of fsm.transitions) {
-        if (!inheritedByFrom.has(transition.from)) inheritedByFrom.set(transition.from, [])
-        const inherited = inheritedByFrom.get(transition.from)
-        if (transition.labels.length === 0) {
-          rows.push({ from: transition.from, cond: '', to: transition.to })
-          continue
-        }
-        const shortened = []
-        for (const label of transition.labels) shortened.push(shortenTableCondition(label, inherited))
-        for (const condition of shortened) rows.push({ from: transition.from, cond: condition, to: transition.to })
-        for (const condition of shortened) if (condition !== '') inherited.push(condition)
-      }
+      const rows = branchRowsFromFsm(fsm).map(row => ({ from: row.from, cond: row.cond, to: row.to }))
+      const resetState = fsm.resetState === undefined ? null : fsm.resetState
+      const resetSignal = fsm.resetSignal === undefined ? null : fsm.resetSignal
+      const resetCondition = fsm.resetCondition === undefined ? null : fsm.resetCondition
+      // Only a detected reset arrow (a concrete reset target state) should emit
+      // hardware reset logic. A reset-like event without a resolvable target is
+      // a priority branch and must not invent an arbitrary reset state.
+      const resetEnabled = resetState !== null
       return {
         moduleName: fsm.moduleName || 'fsm_generated',
         stateVar: fsm.stateVar || 'state_current',
         clock: fsm.clock || 'clk',
-        reset: fsm.resetSignal || 'rst_n',
+        reset: resetSignal || 'rst_n',
+        resetEnabled,
+        resetState,
+        priorityResets: (Array.isArray(fsm.priorityResets) ? fsm.priorityResets : [])
+          .map(guard => ({ condition: guard.condition, state: guard.state })),
         rows,
       }
     }
@@ -3754,9 +5853,18 @@ body[data-ds-dark-theme] .vfsm-page {
       const [fsmIndex, setFsmIndex] = useState(sessionState.fsmIndex)
       const [viewAll, setViewAll] = useState(sessionState.viewAll)
       const [numbering, setNumbering] = useState(sessionState.numbering)
+      const [layoutStyle, setLayoutStyle] = useState(sessionState.layoutStyle === 'star' ? 'star' : 'layered')
       const [edgeModes, setEdgeModes] = useState(() => sessionState.edgeModes)
       const [edgeStyles, setEdgeStyles] = useState(() => sessionState.edgeStyles)
       const [selectedEdge, setSelectedEdge] = useState(null)
+      const [pendingLink, setPendingLink] = useState(null)
+      const [selectedGuard, setSelectedGuard] = useState(null)
+      const [pendingGuard, setPendingGuard] = useState(null)
+      const [guardDraft, setGuardDraft] = useState('')
+      const [edgeDraft, setEdgeDraft] = useState('')
+      const [stateDraft, setStateDraft] = useState('')
+      const [linkDraft, setLinkDraft] = useState('')
+      const [editNote, setEditNote] = useState('')
       const [saveNote, setSaveNote] = useState('')
       const [popupError, setPopupError] = useState('')
       const [standaloneRoot, setStandaloneRoot] = useState(null)
@@ -3766,6 +5874,7 @@ body[data-ds-dark-theme] .vfsm-page {
       const [nodeHistory, setNodeHistory] = useState(() => sessionState.nodeHistory)
       const [connectionOffsets, setConnectionOffsets] = useState(() => sessionState.connectionOffsets)
       const [labelPlacements, setLabelPlacements] = useState(() => sessionState.labelPlacements)
+      const [guardLayouts, setGuardLayouts] = useState(() => sessionState.guardLayouts || {})
       const [selected, setSelected] = useState(null)
       const [zoom, setZoom] = useState(1)
       const [pan, setPan] = useState({ x: 0, y: 0 })
@@ -3782,6 +5891,9 @@ body[data-ds-dark-theme] .vfsm-page {
       const drag = useRef(null)
       const fitKey = useRef('')
       const copyTimer = useRef(null)
+      const linkInput = useRef(null)
+      const guardInput = useRef(null)
+      const guardCancelRef = useRef(false)
 
       useEffect(() => {
         sessionState.tableSynced = tableSynced
@@ -3810,6 +5922,76 @@ body[data-ds-dark-theme] .vfsm-page {
       const allView = viewAll && fsms.length > 1
       const activeIndex = fsms.length === 0 ? 0 : Math.min(fsmIndex, fsms.length - 1)
       const current = fsms.length === 0 ? null : fsms[activeIndex]
+      const selectedTransition = current !== null && selectedEdge !== null && selectedEdge.fsmId === current.id
+        ? (current.transitions.find(transition => transition.from === selectedEdge.from && transition.to === selectedEdge.to) || null)
+        : null
+      const selectedTransitionKey = selectedTransition === null
+        ? ''
+        : transitionKey(selectedTransition.from, selectedTransition.to)
+      const selectedTransitionText = selectedTransition === null ? '' : selectedTransition.labels.join(' / ')
+      const selectedState = current === null || selected === null
+        ? null
+        : (current.states.find(state => state.name === selected) || null)
+      const pendingActive = pendingLink !== null && current !== null && pendingLink.fsmId === current.id
+
+      useEffect(() => {
+        setEdgeDraft(selectedTransitionText)
+      }, [selectedTransitionKey, selectedTransitionText])
+      useEffect(() => {
+        setStateDraft(selected === null ? '' : selected)
+      }, [selected])
+      useEffect(() => {
+        if (pendingLink !== null && (current === null || pendingLink.fsmId !== current.id)) {
+          setPendingLink(null)
+        }
+      }, [current, pendingLink])
+      // Any external Verilog edit (file load, code typing, table edit) must
+      // abandon an in-flight connection or priority edit so it can never target
+      // a stale graph.
+      useEffect(() => {
+        setPendingLink(null)
+        setPendingGuard(null)
+        setGuardDraft('')
+      }, [code])
+      useEffect(() => {
+        if (pendingGuard !== null && (current === null || pendingGuard.fsmId !== current.id)) {
+          setPendingGuard(null)
+          setGuardDraft('')
+        }
+      }, [current, pendingGuard])
+      useEffect(() => {
+        if (selectedGuard === null) return
+        if (current === null || selectedGuard.fsmId !== current.id) { setSelectedGuard(null); return }
+        if (selectedGuard.kind === 'reset') {
+          if (current.resetState === null || current.resetState === undefined) setSelectedGuard(null)
+        } else if ((Array.isArray(current.priorityResets) ? current.priorityResets : [])[selectedGuard.index] === undefined) {
+          setSelectedGuard(null)
+        }
+      }, [current, selectedGuard])
+      useEffect(() => {
+        if (selectedGuard === null || current === null) { setGuardDraft(''); return }
+        if (selectedGuard.kind === 'priority') {
+          const guard = (Array.isArray(current.priorityResets) ? current.priorityResets : [])[selectedGuard.index]
+          setGuardDraft(guard === undefined ? '' : (guard.condition || ''))
+        } else {
+          setGuardDraft('')
+        }
+      }, [selectedGuard, current])
+      useEffect(() => {
+        if (pendingGuard !== null && pendingGuard.target !== null
+          && guardInput.current !== null && typeof guardInput.current.focus === 'function') {
+          guardInput.current.focus()
+        }
+      }, [pendingGuard])
+      // Once both ends of a brand-new connection are picked, the condition
+      // box opens and takes focus for immediate typing.
+      useEffect(() => {
+        if (pendingActive && pendingLink !== null && pendingLink.mode === 'new'
+          && pendingLink.from !== null && pendingLink.to !== null
+          && linkInput.current !== null && typeof linkInput.current.focus === 'function') {
+          linkInput.current.focus()
+        }
+      }, [pendingActive, pendingLink])
 
       // Keep the transition table in sync with the parsed FSM: always in code
       // mode, and in table mode while the table has not been edited locally.
@@ -3837,17 +6019,35 @@ body[data-ds-dark-theme] .vfsm-page {
         return parseVerilog(code).fsms.filter(fsm => fsm.moduleName === current.moduleName).length
       }, [mode, code, current])
       const numberingInfo = useMemo(
-        () => (current === null ? { numberMap: {}, legend: [] } : buildConditionNumbering(current)),
+        () => (current === null
+          ? { numberMap: {}, legend: [], edgeNumbers: {}, fallbackNumbers: {} }
+          : buildConditionNumbering(current)),
         [current],
       )
       const currentEdgeModes = useMemo(
-        () => (current === null ? {} : edgeModeMap(current, numbering, edgeModes)),
-        [current, numbering, edgeModes],
+        () => (current === null ? {} : edgeModeMap(current, numbering, edgeModes, numberingInfo)),
+        [current, numbering, edgeModes, numberingInfo],
       )
-      const currentLegend = useMemo(
-        () => (current === null ? [] : legendForEdgeModes(current, numberingInfo, currentEdgeModes)),
-        [current, numberingInfo, currentEdgeModes],
-      )
+      const currentLegend = useMemo(() => {
+        if (current === null) return []
+        const legend = legendForEdgeModes(current, numberingInfo, currentEdgeModes)
+        if (!pendingActive || pendingLink.mode !== 'relink') return legend
+        const hiddenKey = transitionKey(pendingLink.from, pendingLink.oldTo)
+        return legend.filter(item => item.edgeKey !== hiddenKey)
+      }, [current, numberingInfo, currentEdgeModes, pendingActive, pendingLink])
+      const allShapeValue = useMemo(() => {
+        const shapes = new Set()
+        for (const fsm of fsms) {
+          const styles = edgeStyleMap(fsm, edgeStyles)
+          for (const transition of fsm.transitions) {
+            const style = styles[transitionKey(transition.from, transition.to)]
+            shapes.add(style !== undefined && style.shape !== undefined ? style.shape : 'auto')
+          }
+        }
+        if (shapes.size === 0) return 'auto'
+        if (shapes.size === 1) return Array.from(shapes)[0]
+        return 'mixed'
+      }, [fsms, edgeStyles])
       const currentRouteOffsets = useMemo(
         () => (current === null ? {} : routeOffsetMap(current, routeOffsets)),
         [current, routeOffsets],
@@ -3864,6 +6064,10 @@ body[data-ds-dark-theme] .vfsm-page {
         () => (current === null ? {} : labelPlacementMap(current, labelPlacements)),
         [current, labelPlacements],
       )
+      const currentGuardLayouts = useMemo(
+        () => (current === null ? {} : guardLayoutMap(current, guardLayouts)),
+        [current, guardLayouts],
+      )
       const currentEdgeStyles = useMemo(
         () => (current === null ? {} : edgeStyleMap(current, edgeStyles)),
         [current, edgeStyles],
@@ -3878,12 +6082,19 @@ body[data-ds-dark-theme] .vfsm-page {
       const diagram = useMemo(() => (current === null ? null : layoutFsm(current, {
         labelModes: currentEdgeModes,
         numberMap: numberingInfo.numberMap,
+        edgeNumbers: numberingInfo.edgeNumbers,
+        fallbackNumbers: numberingInfo.fallbackNumbers,
         routeOffsets: currentRouteOffsets,
         nodeOffsets: currentNodeOffsets,
         connectionOffsets: currentConnections,
         labelPlacements: currentLabelPlacements,
         edgeShapes: currentEdgeShapes,
-      })), [current, currentEdgeModes, numberingInfo, currentRouteOffsets, currentNodeOffsets, currentConnections, currentLabelPlacements, currentEdgeShapes])
+        guardLayouts: currentGuardLayouts,
+        layoutStyle,
+        hiddenEdges: pendingActive && pendingLink.mode === 'relink'
+          ? [transitionKey(pendingLink.from, pendingLink.oldTo)]
+          : [],
+      })), [current, currentEdgeModes, numberingInfo, currentRouteOffsets, currentNodeOffsets, currentConnections, currentLabelPlacements, currentEdgeShapes, currentGuardLayouts, layoutStyle, pendingActive, pendingLink])
       const svg = useMemo(
         () => (diagram === null ? '' : svgDocument(diagram, {
           colors: CSS_COLORS,
@@ -3891,18 +6102,33 @@ body[data-ds-dark-theme] .vfsm-page {
           labels: { reset: t('resetTag'), diagram: t('diagram'), legend: t('legendTitle') },
           numbered: numbering,
           numberMap: numberingInfo.numberMap,
+          edgeNumbers: numberingInfo.edgeNumbers,
+          fallbackNumbers: numberingInfo.fallbackNumbers,
           edgeModes: currentEdgeModes,
           edgeStyles: currentEdgeStyles,
           palette: CSS_EDGE_PALETTE,
           legend: currentLegend,
+          selectedEdge: selectedEdge !== null && selectedEdge.fsmId === current.id
+            ? transitionKey(selectedEdge.from, selectedEdge.to)
+            : '',
+          selectedGuard: selectedGuard !== null && current !== null && selectedGuard.fsmId === current.id
+            ? selectedGuard.kind + ':' + selectedGuard.index
+            : '',
+          previewLinks: pendingActive && pendingLink.from !== null && pendingLink.to !== null
+            ? [{ from: pendingLink.from, to: pendingLink.to }]
+            : [],
+          pendingStates: (pendingActive
+            ? [pendingLink.from, pendingLink.to]
+            : [])
+            .filter(name => name !== null && name !== undefined),
         })),
-        [diagram, selected, numbering, numberingInfo, currentEdgeModes, currentEdgeStyles, currentLegend, t],
+        [diagram, selected, selectedEdge, selectedGuard, numbering, numberingInfo, currentEdgeModes, currentEdgeStyles, currentLegend, t, pendingActive, pendingLink],
       )
       const allCards = useMemo(() => {
         if (!allView) return []
         return fsms.map((fsm) => {
           const info = buildConditionNumbering(fsm)
-          const modes = edgeModeMap(fsm, numbering, edgeModes)
+          const modes = edgeModeMap(fsm, numbering, edgeModes, info)
           const styles = edgeStyleMap(fsm, edgeStyles)
           const shapes = {}
           for (const [key, style] of Object.entries(styles)) {
@@ -3912,11 +6138,15 @@ body[data-ds-dark-theme] .vfsm-page {
           const cardDiagram = layoutFsm(fsm, {
             labelModes: modes,
             numberMap: info.numberMap,
+            edgeNumbers: info.edgeNumbers,
+            fallbackNumbers: info.fallbackNumbers,
             routeOffsets: offsets,
             nodeOffsets: nodeOffsetMap(fsm, nodeOffsets),
             connectionOffsets: connectionOffsetMap(fsm, connectionOffsets),
             labelPlacements: labelPlacementMap(fsm, labelPlacements),
             edgeShapes: shapes,
+            guardLayouts: guardLayoutMap(fsm, guardLayouts),
+            layoutStyle,
           })
           return {
             fsm,
@@ -3927,6 +6157,8 @@ body[data-ds-dark-theme] .vfsm-page {
               labels: { reset: t('resetTag'), diagram: t('diagram'), legend: t('legendTitle') },
               numbered: numbering,
               numberMap: info.numberMap,
+              edgeNumbers: info.edgeNumbers,
+              fallbackNumbers: info.fallbackNumbers,
               edgeModes: modes,
               edgeStyles: styles,
               palette: CSS_EDGE_PALETTE,
@@ -3934,7 +6166,7 @@ body[data-ds-dark-theme] .vfsm-page {
             }),
           }
         })
-      }, [allView, fsms, numbering, edgeModes, edgeStyles, routeOffsets, nodeOffsets, connectionOffsets, labelPlacements, t])
+      }, [allView, fsms, numbering, edgeModes, edgeStyles, routeOffsets, nodeOffsets, connectionOffsets, labelPlacements, guardLayouts, layoutStyle, t])
 
       const fit = useCallback(() => {
         const element = viewport.current
@@ -4003,11 +6235,11 @@ body[data-ds-dark-theme] .vfsm-page {
           : (current === null
             ? 'none'
             : current.id + ':' + current.states.length + ':' + current.transitions.length)
-        if (key === fitKey.current) return
-        fitKey.current = key
-        setSelected(null)
+        const fullKey = layoutStyle + '|' + key
+        if (fullKey === fitKey.current) return
+        fitKey.current = fullKey
         if (!allView) fit()
-      }, [parsed, current, fit, allView])
+      }, [parsed, current, fit, allView, layoutStyle])
 
       // A newly shown legend must not change the zoom; pan just enough to keep
       // its bottom edge reachable inside the viewport.
@@ -4059,6 +6291,11 @@ body[data-ds-dark-theme] .vfsm-page {
         sessionState.mode = nextMode
         setSelected(null)
         setSelectedEdge(null)
+        setSelectedGuard(null)
+        setPendingLink(null)
+        setPendingGuard(null)
+        setGuardDraft('')
+        setEditNote('')
       }
 
       const loadSample = () => {
@@ -4110,6 +6347,8 @@ body[data-ds-dark-theme] .vfsm-page {
         sessionState.connectionOffsets = {}
         setLabelPlacements({})
         sessionState.labelPlacements = {}
+        setGuardLayouts({})
+        sessionState.guardLayouts = {}
         setSelected(null)
         setSelectedEdge(null)
         setShowTable(false)
@@ -4122,6 +6361,9 @@ body[data-ds-dark-theme] .vfsm-page {
         const edgeModesValue = loadedObject(metadata.edgeModes)
         setEdgeModes(edgeModesValue)
         sessionState.edgeModes = edgeModesValue
+        const nextLayoutStyle = metadata.layoutStyle === 'star' ? 'star' : 'layered'
+        setLayoutStyle(nextLayoutStyle)
+        sessionState.layoutStyle = nextLayoutStyle
         const edgeStylesValue = loadedObject(metadata.edgeStyles)
         setEdgeStyles(edgeStylesValue)
         sessionState.edgeStyles = edgeStylesValue
@@ -4137,6 +6379,9 @@ body[data-ds-dark-theme] .vfsm-page {
         const labelPlacementsValue = loadedObject(metadata.labelPlacements)
         setLabelPlacements(labelPlacementsValue)
         sessionState.labelPlacements = labelPlacementsValue
+        const guardLayoutsValue = loadedObject(metadata.guardLayouts)
+        setGuardLayouts(guardLayoutsValue)
+        sessionState.guardLayouts = guardLayoutsValue
         if (typeof metadata.showTable === 'boolean') {
           setShowTable(metadata.showTable)
           sessionState.showTable = metadata.showTable
@@ -4268,6 +6513,786 @@ body[data-ds-dark-theme] .vfsm-page {
         sessionState.fsmIndex = index
       }
 
+      // -------------------------------------------------------------------
+      // Diagram-side model editing: every structural edit regenerates the
+      // module from the modified FSM, so Verilog and the transition table
+      // follow immediately.
+      // -------------------------------------------------------------------
+      const cloneTransition = (transition) => {
+        const copy = { ...transition, labels: Array.isArray(transition.labels) ? transition.labels.slice() : [] }
+        if (Array.isArray(transition.labelPriorities)) copy.labelPriorities = transition.labelPriorities.slice()
+        else delete copy.labelPriorities
+        if (transition.unconditionalPriority === undefined) delete copy.unconditionalPriority
+        return copy
+      }
+      const cloneFsm = (fsm) => ({
+        ...fsm,
+        states: fsm.states.map(state => ({ ...state })),
+        transitions: fsm.transitions.map(cloneTransition),
+      })
+      const nextBranchPriorityFor = (fsm, from) => {
+        let maximum = 0
+        for (const transition of fsm.transitions) {
+          if (transition.from !== from) continue
+          if (Array.isArray(transition.labelPriorities)) {
+            for (const priority of transition.labelPriorities) {
+              if (Number.isFinite(priority)) maximum = Math.max(maximum, priority)
+            }
+          }
+          if (Number.isFinite(transition.unconditionalPriority)) {
+            maximum = Math.max(maximum, transition.unconditionalPriority)
+          }
+        }
+        return maximum + 1
+      }
+      const clearCurrentHistories = (fsmId) => {
+        const nextRouteHistory = routeHistory.filter(entry => entry.fsmId !== fsmId)
+        setRouteHistory(nextRouteHistory)
+        sessionState.routeHistory = nextRouteHistory
+        const nextNodeHistory = nodeHistory.filter(entry => entry.fsmId !== fsmId)
+        setNodeHistory(nextNodeHistory)
+        sessionState.nodeHistory = nextNodeHistory
+      }
+      const applyFsmModel = (nextFsm) => {
+        if (current === null || nextFsm === null) return false
+        const tableModel = tableFromFsm(nextFsm)
+        const stateOrder = []
+        if (nextFsm.resetState !== null && nextFsm.resetState !== undefined
+          && nextFsm.states.some(state => state.name === nextFsm.resetState)) {
+          stateOrder.push(nextFsm.resetState)
+        }
+        for (const state of nextFsm.states) {
+          if (stateOrder.indexOf(state.name) < 0) stateOrder.push(state.name)
+        }
+        tableModel.states = stateOrder
+        const generatedNext = generateVerilogFromTable(tableModel)
+        if (generatedNext.empty) {
+          setEditNote(t('editEmpty'))
+          return false
+        }
+        const owner = current.moduleName === undefined || current.moduleName === null
+          ? nextFsm.moduleName
+          : current.moduleName
+        const merged = replaceModuleInSource(code, owner, generatedNext.code)
+        const nextCode = merged === null ? generatedNext.code : merged
+        if (nextCode !== code) changeCode(nextCode, fileName)
+        const nextTable = tableFromFsm(nextFsm)
+        setTable(nextTable)
+        sessionState.table = nextTable
+        setTableSynced(true)
+        return true
+      }
+      const rewriteTransitionStores = (mapper) => {
+        const rewrite = (store) => {
+          const next = {}
+          for (const [key, value] of Object.entries(store)) {
+            const parts = key.split('\u0000')
+            if (parts.length !== 3) { next[key] = value; continue }
+            const [fsmId, from, to] = parts
+            const mapped = mapper(fsmId, from, to)
+            if (mapped === null || mapped === undefined) continue
+            next[fsmId + '\u0000' + transitionKey(mapped.from, mapped.to)] = value
+          }
+          return next
+        }
+        const nextRoute = rewrite(routeOffsets)
+        setRouteOffsets(nextRoute)
+        sessionState.routeOffsets = nextRoute
+        const nextConnections = rewrite(connectionOffsets)
+        setConnectionOffsets(nextConnections)
+        sessionState.connectionOffsets = nextConnections
+        const nextLabels = rewrite(labelPlacements)
+        setLabelPlacements(nextLabels)
+        sessionState.labelPlacements = nextLabels
+        const nextStyles = rewrite(edgeStyles)
+        setEdgeStyles(nextStyles)
+        sessionState.edgeStyles = nextStyles
+      }
+      const rewriteNodeOffsets = (mapper) => {
+        const next = {}
+        for (const [key, value] of Object.entries(nodeOffsets)) {
+          const parts = key.split('\u0000')
+          if (parts.length !== 2) { next[key] = value; continue }
+          const [fsmId, name] = parts
+          const mapped = mapper(fsmId, name)
+          if (mapped === null || mapped === undefined) continue
+          next[fsmId + '\u0000' + mapped] = value
+        }
+        setNodeOffsets(next)
+        sessionState.nodeOffsets = next
+      }
+      const moveEdgeMetadata = (fsmId, oldFrom, oldTo, newFrom, newTo) => {
+        if (oldFrom === newFrom && oldTo === newTo) return
+        const oldKey = fsmId + '\u0000' + transitionKey(oldFrom, oldTo)
+        const newKey = fsmId + '\u0000' + transitionKey(newFrom, newTo)
+        const move = (store, setter, sessionKey) => {
+          if (store[oldKey] === undefined) return
+          const next = { ...store }
+          if (next[newKey] === undefined) next[newKey] = next[oldKey]
+          delete next[oldKey]
+          setter(next)
+          sessionState[sessionKey] = next
+        }
+        move(routeOffsets, setRouteOffsets, 'routeOffsets')
+        move(connectionOffsets, setConnectionOffsets, 'connectionOffsets')
+        move(labelPlacements, setLabelPlacements, 'labelPlacements')
+        move(edgeStyles, setEdgeStyles, 'edgeStyles')
+      }
+      const uniqueStateName = (base, names, ignore) => {
+        let name = base
+        let index = 2
+        while (names.indexOf(name) >= 0 && name !== ignore) {
+          name = base + '_' + index
+          index += 1
+        }
+        return name
+      }
+      const renameState = (oldName, rawName) => {
+        if (current === null) return
+        const trimmed = String(rawName === undefined || rawName === null ? '' : rawName).trim()
+        if (trimmed === '' || trimmed === oldName) { setStateDraft(oldName); return }
+        const clean = sanitizeIdentifier(trimmed, 'S')
+        const names = current.states.map(state => state.name)
+        const newName = uniqueStateName(clean, names, oldName)
+        if (newName === oldName) { setStateDraft(oldName); return }
+        const nextStates = current.states.map(state => (state.name === oldName ? { ...state, name: newName } : { ...state }))
+        const nextTransitions = current.transitions.map((transition) => {
+          const copy = cloneTransition(transition)
+          if (copy.from === oldName) copy.from = newName
+          if (copy.to === oldName) copy.to = newName
+          return copy
+        })
+        const nextFsm = {
+          ...current,
+          states: nextStates,
+          transitions: nextTransitions,
+          resetState: current.resetState === oldName ? newName : current.resetState,
+          priorityResets: (Array.isArray(current.priorityResets) ? current.priorityResets : []).map(guard => ({
+            ...guard,
+            state: guard.state === oldName ? newName : guard.state,
+          })),
+        }
+        if (!applyFsmModel(nextFsm)) return
+        rewriteTransitionStores((fsmId, from, to) => {
+          if (fsmId !== current.id) return { from, to }
+          return { from: from === oldName ? newName : from, to: to === oldName ? newName : to }
+        })
+        rewriteNodeOffsets((fsmId, name) => (fsmId === current.id && name === oldName ? newName : name))
+        clearCurrentHistories(current.id)
+        setSelected(previous => (previous === oldName ? newName : previous))
+        setSelectedEdge(previous => (previous !== null && previous.fsmId === current.id
+          ? {
+            ...previous,
+            from: previous.from === oldName ? newName : previous.from,
+            to: previous.to === oldName ? newName : previous.to,
+          }
+          : previous))
+        setPendingLink(previous => (previous === null ? null : {
+          ...previous,
+          from: previous.from === oldName ? newName : previous.from,
+          to: previous.to === oldName ? newName : previous.to,
+          oldTo: previous.oldTo === oldName ? newName : previous.oldTo,
+        }))
+        setStateDraft(newName)
+        setEditNote('')
+      }
+      const deleteState = (name) => {
+        if (current === null) return
+        if (current.states.length <= 1) {
+          setEditNote(t('cannotDeleteLastState'))
+          return
+        }
+        const nextStates = current.states.filter(state => state.name !== name).map(state => ({ ...state }))
+        const nextTransitions = current.transitions
+          .filter(transition => transition.from !== name && transition.to !== name)
+          .map(cloneTransition)
+        normalizeTransitionPriorities(nextTransitions)
+        const nextFsm = {
+          ...current,
+          states: nextStates,
+          transitions: nextTransitions,
+          resetState: current.resetState === name ? (nextStates[0] === undefined ? null : nextStates[0].name) : current.resetState,
+          priorityResets: (Array.isArray(current.priorityResets) ? current.priorityResets : [])
+            .filter(guard => guard.state !== name),
+        }
+        if (!applyFsmModel(nextFsm)) return
+        remapGuardLayouts(current.id, guardListOf(current), guardListOf(nextFsm))
+        rewriteTransitionStores((fsmId, from, to) => {
+          if (fsmId !== current.id) return { from, to }
+          if (from === name || to === name) return null
+          return { from, to }
+        })
+        rewriteNodeOffsets((fsmId, nodeName) => (fsmId === current.id && nodeName === name ? null : nodeName))
+        clearCurrentHistories(current.id)
+        setSelected(previous => (previous === name ? null : previous))
+        setSelectedEdge(previous => (previous !== null && previous.fsmId === current.id
+          && (previous.from === name || previous.to === name) ? null : previous))
+        if (pendingLink !== null && (pendingLink.from === name || pendingLink.to === name || pendingLink.oldTo === name)) {
+          setPendingLink(null)
+        }
+        if (pendingGuard !== null && pendingGuard.target === name) {
+          setPendingGuard(null)
+          setGuardDraft('')
+        }
+        if (selectedGuard !== null && current !== null && selectedGuard.fsmId === current.id) {
+          setSelectedGuard(null)
+        }
+        setEditNote('')
+      }
+      const deleteEdge = (from, to) => {
+        if (current === null) return
+        const nextTransitions = current.transitions
+          .filter(transition => !(transition.from === from && transition.to === to))
+          .map(cloneTransition)
+        normalizeTransitionPriorities(nextTransitions)
+        const nextFsm = {
+          ...current,
+          states: current.states.map(state => ({ ...state })),
+          transitions: nextTransitions,
+        }
+        if (!applyFsmModel(nextFsm)) return
+        rewriteTransitionStores((fsmId, edgeFrom, edgeTo) => {
+          if (fsmId === current.id && edgeFrom === from && edgeTo === to) return null
+          return { from: edgeFrom, to: edgeTo }
+        })
+        clearCurrentHistories(current.id)
+        setSelectedEdge(previous => (previous !== null && previous.fsmId === current.id
+          && previous.from === from && previous.to === to ? null : previous))
+        setEditNote('')
+      }
+      const guardListOf = (fsm) => (Array.isArray(fsm.priorityResets) ? fsm.priorityResets : [])
+      const normalizeGuardCondition = (raw) => stripConditionComments(String(raw === undefined || raw === null ? '' : raw))
+        .replace(/\s+/g, ' ')
+        .trim()
+        .replace(/^if\s+/i, '')
+        .replace(/;\s*$/, '')
+        .trim()
+      const guardConditionExists = (fsm, condition, exceptIndex) => {
+        const cleaned = normalizeGuardCondition(condition)
+        if (cleaned === '') return false
+        const resetCondition = normalizeGuardCondition(fsm.resetCondition || '')
+        if (resetCondition !== '' && resetCondition === cleaned) return true
+        return guardListOf(fsm).some((guard, index) => index !== exceptIndex
+          && normalizeGuardCondition(guard.condition) === cleaned)
+      }
+      const remapGuardLayouts = (fsmId, oldGuards, newGuards) => {
+        const prefix = fsmId + '\u0000'
+        const oldPrefix = prefix + 'p'
+        const next = {}
+        for (const [key, value] of Object.entries(guardLayouts)) {
+          if (key.startsWith(oldPrefix)) continue
+          next[key] = value
+        }
+        const used = new Set()
+        oldGuards.forEach((guard, oldIndex) => {
+          const value = guardLayouts[oldPrefix + oldIndex]
+          if (value === undefined) return
+          for (let index = 0; index < newGuards.length; index += 1) {
+            if (used.has(index)) continue
+            if (newGuards[index].condition === guard.condition && newGuards[index].state === guard.state) {
+              used.add(index)
+              next[prefix + 'p' + index] = value
+              break
+            }
+          }
+        })
+        setGuardLayouts(next)
+        sessionState.guardLayouts = next
+        const nextHistory = routeHistory.filter(entry => !(entry.fsmId === fsmId && entry.kind === 'guard'))
+        if (nextHistory.length !== routeHistory.length) {
+          setRouteHistory(nextHistory)
+          sessionState.routeHistory = nextHistory
+        }
+      }
+      const selectGuard = (guard) => {
+        if (current === null || guard === null || guard === undefined) return
+        if (pendingLink !== null || pendingGuard !== null) return
+        setSelectedGuard({ fsmId: current.id, kind: guard.kind, index: guard.index })
+        setSelectedEdge(null)
+        setSelected(null)
+        setEditNote('')
+      }
+      const startNewGuard = () => {
+        if (current === null) return
+        if (pendingLink !== null) { setEditNote(t('finishLinkFirst')); return }
+        if (pendingGuard !== null) { setPendingGuard(null); setGuardDraft(''); setEditNote(''); return }
+        const target = selected !== null && current.states.some(state => state.name === selected) ? selected : null
+        setSelectedEdge(null)
+        setSelectedGuard(null)
+        setSelected(null)
+        setGuardDraft('')
+        setPendingGuard({ fsmId: current.id, target })
+        setEditNote('')
+      }
+      const cancelPendingGuard = () => {
+        setPendingGuard(null)
+        setGuardDraft('')
+        setEditNote('')
+      }
+      const choosePendingGuardTarget = (name) => {
+        if (pendingGuard === null || current === null) return
+        if (!current.states.some(state => state.name === name)) return
+        setPendingGuard(previous => (previous === null ? null : { ...previous, target: name }))
+        setEditNote('')
+      }
+      const commitPendingGuard = () => {
+        if (pendingGuard === null || current === null) return
+        if (pendingGuard.fsmId !== current.id) {
+          setPendingGuard(null)
+          setGuardDraft('')
+          return
+        }
+        if (pendingGuard.target === null || !current.states.some(state => state.name === pendingGuard.target)) {
+          setEditNote(t('linkNeedTarget'))
+          return
+        }
+        const condition = normalizeGuardCondition(guardDraft)
+        if (condition === '') {
+          setEditNote(t('priorityConditionMissing'))
+          if (guardInput.current !== null && typeof guardInput.current.focus === 'function') guardInput.current.focus()
+          return
+        }
+        if (guardConditionExists(current, condition)) {
+          setEditNote(t('priorityExists'))
+          return
+        }
+        const guards = guardListOf(current)
+        const nextGuards = guards.map(guard => ({ ...guard })).concat([{ condition, state: pendingGuard.target }])
+        const nextFsm = { ...current, priorityResets: nextGuards }
+        if (!applyFsmModel(nextFsm)) return
+        remapGuardLayouts(current.id, guards, nextGuards)
+        clearCurrentHistories(current.id)
+        setSelectedGuard({ fsmId: current.id, kind: 'priority', index: guards.length })
+        setSelectedEdge(null)
+        setSelected(null)
+        setPendingGuard(null)
+        setGuardDraft('')
+        setEditNote('')
+      }
+      const setGuardTarget = (guard, name) => {
+        if (current === null || guard === null || guard === undefined) return
+        if (!current.states.some(state => state.name === name)) return
+        const nextFsm = { ...current }
+        if (guard.kind === 'reset') {
+          if (current.resetState === name) return
+          nextFsm.resetState = name
+        } else {
+          const guards = guardListOf(current).map(item => ({ ...item }))
+          if (guards[guard.index] === undefined) return
+          if (guards[guard.index].state === name) return
+          // Keep a condition typed in the same panel when the target changes.
+          const draft = normalizeGuardCondition(guardDraft)
+          if (draft !== '' && draft !== guards[guard.index].condition
+            && !guardConditionExists(current, draft, guard.index)) {
+            guards[guard.index].condition = draft
+          }
+          guards[guard.index].state = name
+          nextFsm.priorityResets = guards
+        }
+        if (!applyFsmModel(nextFsm)) return
+        setSelectedGuard({ fsmId: current.id, kind: guard.kind, index: guard.index })
+        setSelectedEdge(null)
+        setSelected(null)
+        setEditNote('')
+      }
+      const commitGuardCondition = (guard) => {
+        if (current === null || guard === null || guard === undefined || guard.kind !== 'priority') return
+        const guards = guardListOf(current).map(item => ({ ...item }))
+        if (guards[guard.index] === undefined) return
+        const condition = normalizeGuardCondition(guardDraft)
+        if (condition === '') {
+          setEditNote(t('priorityConditionMissing'))
+          return
+        }
+        if (condition === guards[guard.index].condition) {
+          setEditNote('')
+          return
+        }
+        if (guardConditionExists(current, condition, guard.index)) {
+          setEditNote(t('priorityExists'))
+          return
+        }
+        guards[guard.index].condition = condition
+        const nextFsm = { ...current, priorityResets: guards }
+        if (!applyFsmModel(nextFsm)) return
+        setSelectedGuard({ fsmId: current.id, kind: 'priority', index: guard.index })
+        setGuardDraft(condition)
+        setEditNote('')
+      }
+      const deleteGuard = (guard) => {
+        if (current === null || guard === null || guard === undefined) return
+        if (guard.kind !== 'priority') {
+          setEditNote(t('resetArrowDeleteUnsupported'))
+          return
+        }
+        const guards = guardListOf(current)
+        if (guards[guard.index] === undefined) return
+        const nextGuards = guards.filter((item, index) => index !== guard.index).map(item => ({ ...item }))
+        const nextFsm = { ...current, priorityResets: nextGuards }
+        if (!applyFsmModel(nextFsm)) return
+        remapGuardLayouts(current.id, guards, nextGuards)
+        clearCurrentHistories(current.id)
+        setSelectedGuard(null)
+        setGuardDraft('')
+        setEditNote('')
+      }
+      const addState = () => {
+        if (current === null) return
+        if (pendingLink !== null) { setEditNote(t('finishLinkFirst')); return }
+        if (pendingGuard !== null) { setEditNote(t('finishGuardFirst')); return }
+        const names = current.states.map(state => state.name)
+        let index = 0
+        while (names.indexOf('S' + index) >= 0) index += 1
+        const name = 'S' + index
+        const nextFsm = {
+          ...current,
+          states: current.states.map(state => ({ ...state })).concat([{ name, encoding: '' }]),
+          transitions: current.transitions.map(cloneTransition),
+        }
+        if (!applyFsmModel(nextFsm)) return
+        setSelectedEdge(null)
+        setSelectedGuard(null)
+        setSelected(name)
+        setEditNote('')
+      }
+      const editEdgeLabels = (from, to, rawText) => {
+        if (current === null) return
+        const transition = current.transitions.find(entry => entry.from === from && entry.to === to)
+        if (transition === undefined) return
+        const labels = String(rawText === undefined || rawText === null ? '' : rawText)
+          .split(' / ')
+          .map(label => label.trim())
+          .filter(label => label !== '')
+        const oldText = transition.labels.join(' / ')
+        if (labels.join(' / ') === oldText) {
+          setEdgeDraft(oldText)
+          return
+        }
+        if (labels.length === 0) {
+          const otherFallback = current.transitions.find(entry => entry.from === from
+            && !(entry.from === from && entry.to === to) && entry.labels.length === 0)
+          if (otherFallback !== undefined) {
+            setEditNote(t('fallbackConflict'))
+            setEdgeDraft(oldText)
+            return
+          }
+        }
+        let maxPriority = 0
+        for (const entry of current.transitions) {
+          if (entry.from !== from) continue
+          if (Array.isArray(entry.labelPriorities)) {
+            for (const priority of entry.labelPriorities) if (Number.isFinite(priority)) maxPriority = Math.max(maxPriority, priority)
+          }
+          if (Number.isFinite(entry.unconditionalPriority)) maxPriority = Math.max(maxPriority, entry.unconditionalPriority)
+        }
+        let nextPriority = maxPriority + 1
+        const oldPriorities = Array.isArray(transition.labelPriorities) ? transition.labelPriorities.slice() : []
+        const oldUnconditional = transition.unconditionalPriority
+        const nextTransitions = current.transitions.map((entry) => {
+          if (entry.from !== from || entry.to !== to) return cloneTransition(entry)
+          const copy = cloneTransition(entry)
+          if (labels.length === 0) {
+            copy.labels = []
+            delete copy.labelPriorities
+            const priority = oldUnconditional !== undefined
+              ? oldUnconditional
+              : (oldPriorities[0] !== undefined ? oldPriorities[0] : nextPriority)
+            copy.unconditionalPriority = priority
+          } else {
+            const priorities = labels.map((label, index) => {
+              if (oldPriorities[index] !== undefined) return oldPriorities[index]
+              if (oldUnconditional !== undefined && index === 0) return oldUnconditional
+              return nextPriority++
+            })
+            copy.labels = labels
+            copy.labelPriorities = priorities
+            delete copy.unconditionalPriority
+          }
+          return copy
+        })
+        normalizeTransitionPriorities(nextTransitions)
+        const nextFsm = {
+          ...current,
+          states: current.states.map(state => ({ ...state })),
+          transitions: nextTransitions,
+        }
+        if (!applyFsmModel(nextFsm)) return
+        setEdgeDraft(labels.join(' / '))
+      }
+      const startNewLink = () => {
+        if (current === null || pendingLink !== null) return
+        if (pendingGuard !== null) { setEditNote(t('finishGuardFirst')); return }
+        const from = selected !== null && current.states.some(state => state.name === selected) ? selected : null
+        setSelectedEdge(null)
+        setSelectedGuard(null)
+        setLinkDraft('')
+        setPendingLink({
+          mode: 'new',
+          fsmId: current.id,
+          from,
+          to: null,
+          labels: [],
+          labelPriorities: [],
+          unconditionalPriority: undefined,
+        })
+        setEditNote('')
+      }
+      const startRelink = () => {
+        if (current === null || pendingLink !== null || selectedEdge === null || selectedEdge.fsmId !== current.id) return
+        if (pendingGuard !== null) { setEditNote(t('finishGuardFirst')); return }
+        const transition = current.transitions.find(entry => entry.from === selectedEdge.from && entry.to === selectedEdge.to)
+        if (transition === undefined) return
+        setLinkDraft('')
+        setPendingLink({
+          mode: 'relink',
+          fsmId: current.id,
+          from: transition.from,
+          oldTo: transition.to,
+          to: null,
+          labels: transition.labels.slice(),
+          labelPriorities: Array.isArray(transition.labelPriorities) ? transition.labelPriorities.slice() : undefined,
+          unconditionalPriority: transition.unconditionalPriority,
+        })
+        setSelectedEdge(null)
+        setSelected(transition.from)
+        setEditNote('')
+      }
+      const choosePendingState = (name) => {
+        if (!pendingActive || current === null) return
+        if (!current.states.some(state => state.name === name)) return
+        setPendingLink((previous) => {
+          if (previous === null) return null
+          if (previous.from === null) return { ...previous, from: name, to: null }
+          return { ...previous, to: name }
+        })
+        setSelected(name)
+      }
+      const cancelPendingLink = () => {
+        setPendingLink(null)
+        setLinkDraft('')
+        setEditNote('')
+      }
+      const commitPendingLink = () => {
+        if (!pendingActive || pendingLink === null || current === null) return
+        const from = pendingLink.from
+        const to = pendingLink.to
+        if (from === null || from === undefined || to === null || to === undefined) {
+          setEditNote(t('linkNeedTarget'))
+          return
+        }
+        if (!current.states.some(state => state.name === from) || !current.states.some(state => state.name === to)) {
+          setEditNote(t('linkStateMissing'))
+          return
+        }
+        const nextTransitions = current.transitions.map(cloneTransition)
+        let changed = false
+        let oldFrom = null
+        let oldTo = null
+        if (pendingLink.mode === 'relink') {
+          oldFrom = pendingLink.from
+          oldTo = pendingLink.oldTo
+          if (oldFrom !== from || oldTo !== to) {
+            const oldIndex = nextTransitions.findIndex(entry => entry.from === oldFrom && entry.to === oldTo)
+            if (oldIndex >= 0) {
+              nextTransitions.splice(oldIndex, 1)
+              changed = true
+            }
+          }
+        }
+        const draftLabels = pendingLink.mode === 'new'
+          ? String(linkDraft === undefined || linkDraft === null ? '' : linkDraft)
+            .split(' / ')
+            .map(label => label.trim())
+            .filter(label => label !== '')
+          : (Array.isArray(pendingLink.labels) ? pendingLink.labels.slice() : [])
+        const pendingLabels = draftLabels
+        let pendingPriorities
+        if (pendingLink.mode === 'new') {
+          const firstPriority = pendingLabels.length > 0 ? nextBranchPriorityFor(current, from) : 1
+          pendingPriorities = pendingLabels.map((_, index) => firstPriority + index)
+        } else {
+          pendingPriorities = Array.isArray(pendingLink.labelPriorities)
+            ? pendingLink.labelPriorities.slice()
+            : pendingLabels.map((_, index) => index + 1)
+        }
+        const pendingUnconditional = Number.isFinite(pendingLink.unconditionalPriority)
+          ? pendingLink.unconditionalPriority
+          : undefined
+        const existing = nextTransitions.find(entry => entry.from === from && entry.to === to)
+        if (existing !== undefined && pendingLabels.length === 0) {
+          if (pendingLink.mode === 'new' && existing.labels.length > 0) {
+            setEditNote(t('edgeExists'))
+            return
+          }
+          if (pendingLink.mode === 'relink' && existing.labels.length > 0) {
+            // Reconnecting an else branch to a target that already has
+            // conditional branches makes those conditions redundant: every
+            // unmatched path now falls through to this target.
+            existing.labels = []
+            delete existing.labelPriorities
+            existing.unconditionalPriority = pendingUnconditional === undefined
+              ? nextBranchPriorityFor(current, from)
+              : pendingUnconditional
+            changed = true
+          } else if (existing.labels.length === 0 && pendingUnconditional !== undefined
+            && existing.unconditionalPriority !== pendingUnconditional) {
+            existing.unconditionalPriority = pendingUnconditional
+            changed = true
+          }
+        } else if (existing !== undefined) {
+          if (pendingLabels.length > 0) {
+            if (existing.labels.length === 0) {
+              existing.labels = pendingLabels
+              existing.labelPriorities = pendingPriorities
+              delete existing.unconditionalPriority
+              changed = true
+            } else {
+              const existingLabels = existing.labels.slice()
+              const existingPriorities = Array.isArray(existing.labelPriorities)
+                ? existing.labelPriorities.slice()
+                : existingLabels.map((_, index) => index + 1)
+              let appended = false
+              pendingLabels.forEach((label, index) => {
+                if (existingLabels.indexOf(label) < 0) {
+                  existingLabels.push(label)
+                  existingPriorities.push(pendingPriorities[index] === undefined
+                    ? nextBranchPriorityFor(current, from)
+                    : pendingPriorities[index])
+                  appended = true
+                }
+              })
+              if (appended) {
+                existing.labels = existingLabels
+                existing.labelPriorities = existingPriorities
+                changed = true
+              }
+            }
+          }
+        } else {
+          if (pendingLabels.length > 0) {
+            nextTransitions.push({
+              from,
+              to,
+              labels: pendingLabels,
+              labelPriorities: pendingPriorities,
+            })
+          } else {
+            const otherFallback = nextTransitions.find(entry => entry.from === from && entry.labels.length === 0)
+            if (otherFallback !== undefined) {
+              setEditNote(t('fallbackConflict'))
+              return
+            }
+            nextTransitions.push({
+              from,
+              to,
+              labels: [],
+              unconditionalPriority: pendingUnconditional === undefined
+                ? nextBranchPriorityFor(current, from)
+                : pendingUnconditional,
+            })
+          }
+          changed = true
+        }
+        if (changed) {
+          normalizeTransitionPriorities(nextTransitions)
+          const nextFsm = {
+            ...current,
+            states: current.states.map(state => ({ ...state })),
+            transitions: nextTransitions,
+          }
+          if (!applyFsmModel(nextFsm)) return
+          if (pendingLink.mode === 'relink' && oldFrom !== null && oldTo !== null) {
+            moveEdgeMetadata(current.id, oldFrom, oldTo, from, to)
+          }
+          clearCurrentHistories(current.id)
+        }
+        setPendingLink(null)
+        setLinkDraft('')
+        setSelectedEdge({ fsmId: current.id, from, to })
+        setSelected(null)
+        setEditNote('')
+      }
+      const regenerateSelectedEdge = () => {
+        if (current === null || selectedEdge === null || selectedEdge.fsmId !== current.id) return
+        const key = routeKeyFor(current.id, selectedEdge.from, selectedEdge.to)
+        if (routeOffsets[key] !== undefined) {
+          const next = { ...routeOffsets }
+          delete next[key]
+          setRouteOffsets(next)
+          sessionState.routeOffsets = next
+        }
+        setEditNote('')
+      }
+      const deleteCurrentSelection = () => {
+        if (current === null || pendingLink !== null) return
+        if (selectedGuard !== null && selectedGuard.fsmId === current.id) {
+          deleteGuard(selectedGuard)
+          return
+        }
+        if (selectedEdge !== null && selectedEdge.fsmId === current.id) {
+          deleteEdge(selectedEdge.from, selectedEdge.to)
+          return
+        }
+        if (selected !== null) deleteState(selected)
+      }
+      const onCanvasKeyDown = (event) => {
+        if (event.altKey || event.ctrlKey || event.metaKey) return
+        const key = event.key
+        if (pendingGuard !== null) {
+          if (key === 'Escape') {
+            event.preventDefault()
+            cancelPendingGuard()
+            return
+          }
+          if (key === 'Enter') {
+            event.preventDefault()
+            commitPendingGuard()
+            return
+          }
+          return
+        }
+        if (pendingLink !== null) {
+          if (key === 'Escape') {
+            event.preventDefault()
+            cancelPendingLink()
+            return
+          }
+          if (key === 'c' || key === 'C') {
+            event.preventDefault()
+            commitPendingLink()
+            return
+          }
+          return
+        }
+        if (key === 'u' || key === 'U') {
+          event.preventDefault()
+          startRelink()
+          return
+        }
+        if (key === 'Delete') {
+          event.preventDefault()
+          deleteCurrentSelection()
+          return
+        }
+        if (key === 'Escape') {
+          event.preventDefault()
+          setSelected(null)
+          setSelectedEdge(null)
+          setSelectedGuard(null)
+          setPendingGuard(null)
+          setGuardDraft('')
+          setEditNote('')
+        }
+      }
+      const commitEdgeText = () => {
+        if (current === null || selectedEdge === null || selectedEdge.fsmId !== current.id) return
+        editEdgeLabels(selectedEdge.from, selectedEdge.to, edgeDraft)
+      }
+      const commitStateName = () => {
+        if (current === null || selected === null) return
+        renameState(selected, stateDraft)
+      }
+
       const copyVerilog = async () => {
         if (generatedCode === '') return
         let copiedNow = false
@@ -4342,15 +7367,67 @@ body[data-ds-dark-theme] .vfsm-page {
         return edge === undefined ? null : edge
       }
 
+      const guardAtPoint = (clientX, clientY) => {
+        const doc = eventDocument()
+        if (doc === undefined || doc === null || doc.elementFromPoint === undefined) return null
+        const element = doc.elementFromPoint(clientX, clientY)
+        if (element === null || element === undefined || element.closest === undefined) return null
+        const guardTarget = element.closest('[data-start-guard]')
+        if (guardTarget === null || guardTarget === undefined || diagram === null) return null
+        if (!Array.isArray(diagram.startGuards)) return null
+        const guardIndex = Number(guardTarget.getAttribute('data-start-guard'))
+        const guard = diagram.startGuards[guardIndex]
+        if (guard === undefined || guard === null) return null
+        const partTarget = element.closest('[data-start-part]')
+        let part = partTarget === null || partTarget === undefined ? '' : partTarget.getAttribute('data-start-part')
+        if (part !== 'start' && part !== 'end' && part !== 'line') {
+          if (element.closest('.vfsm-start-arrow') !== null) part = 'end'
+          else if (element.closest('.vfsm-start-dot') !== null) part = 'start'
+          else part = 'line'
+        }
+        return { guard, part }
+      }
+
       const onPointerDown = (event) => {
         if (event.button !== 0) return
+        if (event.currentTarget !== null && event.currentTarget !== undefined && typeof event.currentTarget.focus === 'function') {
+          event.currentTarget.focus({ preventScroll: true })
+        }
         let started = false
         const activeDocument = eventDocument()
         const element = activeDocument !== undefined && activeDocument !== null && activeDocument.elementFromPoint !== undefined
           ? activeDocument.elementFromPoint(event.clientX, event.clientY)
           : null
         if (element !== null && element !== undefined && element.closest !== undefined && current !== null) {
-          const stateTarget = element.closest('[data-state]')
+          if (pendingLink === null && pendingGuard === null
+            && element.closest('[data-start-guard]') !== null && element.closest('[data-start-guard]') !== undefined) {
+            const hit = guardAtPoint(event.clientX, event.clientY)
+            if (hit !== null) {
+              const guard = hit.guard
+              selectGuard(guard)
+              const guardKey = guardKeyFor(guard)
+              const storeKey = current.id + '\u0000' + guardKey
+              const previousEntry = normalizeGuardLayoutEntry(guardLayouts[storeKey])
+              const existing = previousEntry === null ? {} : previousEntry
+              drag.current = {
+                kind: 'guard',
+                part: hit.part,
+                fsmId: current.id,
+                guard: { kind: guard.kind, index: guard.index },
+                target: guard.state,
+                guardKey,
+                previousEntry,
+                nextEntry: previousEntry,
+                startOffsetBase: existing.startOffset === undefined ? { x: 0, y: 0 } : existing.startOffset,
+                routeOffsetBase: existing.routeOffset === undefined ? { x: 0, y: 0 } : existing.routeOffset,
+                x: event.clientX,
+                y: event.clientY,
+                moved: false,
+              }
+              started = true
+            }
+          }
+          const stateTarget = started ? null : element.closest('[data-state]')
           if (stateTarget !== null && stateTarget !== undefined) {
             const name = stateTarget.getAttribute('data-state')
             const existing = nodeOffsets[nodeKeyFor(current.id, name)]
@@ -4369,7 +7446,7 @@ body[data-ds-dark-theme] .vfsm-page {
             started = true
           }
         }
-        if (!started) {
+        if (!started && pendingLink === null && pendingGuard === null) {
           const edge = edgeAtPoint(event.clientX, event.clientY)
           if (edge !== null && current !== null) {
             const point = graphPoint(event.clientX, event.clientY)
@@ -4392,7 +7469,7 @@ body[data-ds-dark-theme] .vfsm-page {
             }
           }
         }
-        if (!started) {
+        if (!started && pendingLink === null && pendingGuard === null) {
           const edge = edgeAtPoint(event.clientX, event.clientY)
           if (edge !== null && current !== null) {
             const point = graphPoint(event.clientX, event.clientY)
@@ -4454,6 +7531,43 @@ body[data-ds-dark-theme] .vfsm-page {
           if (Math.abs(dx) >= Math.abs(dy)) moveY = 0
           else moveX = 0
         }
+        if (state.kind === 'guard') {
+          if (!state.moved) return
+          let entry = normalizeGuardLayoutEntry(state.nextEntry)
+          if (entry === null) entry = {}
+          if (state.part === 'end') {
+            const center = nodeCenter(state.target)
+            const point = graphPoint(event.clientX, event.clientY)
+            if (center === null || point === null) return
+            let angle = Math.atan2(point.y - center.y, point.x - center.x)
+            if (axisLocked) angle = Math.round(angle / (Math.PI / 2)) * (Math.PI / 2)
+            entry = normalizeGuardLayoutEntry({ ...entry, toAngle: angle })
+          } else if (state.part === 'start') {
+            entry = normalizeGuardLayoutEntry({
+              ...entry,
+              startOffset: {
+                x: state.startOffsetBase.x + moveX,
+                y: state.startOffsetBase.y + moveY,
+              },
+            })
+          } else {
+            entry = normalizeGuardLayoutEntry({
+              ...entry,
+              routeOffset: {
+                x: state.routeOffsetBase.x + moveX,
+                y: state.routeOffsetBase.y + moveY,
+              },
+            })
+          }
+          state.nextEntry = entry
+          const key = state.fsmId + '\u0000' + state.guardKey
+          const next = { ...guardLayouts }
+          if (entry === null) delete next[key]
+          else next[key] = entry
+          setGuardLayouts(next)
+          sessionState.guardLayouts = next
+          return
+        }
         if (state.kind === 'node') {
           if (!state.moved) return
           const offset = { x: state.baseX + moveX, y: state.baseY + moveY }
@@ -4495,6 +7609,15 @@ body[data-ds-dark-theme] .vfsm-page {
           const next = { ...connectionOffsets, [key]: nextEntry }
           setConnectionOffsets(next)
           sessionState.connectionOffsets = next
+          // A new connection point invalidates the old manual bend: rebuild
+          // the line from the new anchors with the fewest bends / smoothest
+          // curve instead of keeping the previous polyline.
+          if (routeOffsets[key] !== undefined) {
+            const nextRoutes = { ...routeOffsets }
+            delete nextRoutes[key]
+            setRouteOffsets(nextRoutes)
+            sessionState.routeOffsets = nextRoutes
+          }
           return
         }
         if (state.kind === 'edge') {
@@ -4511,6 +7634,15 @@ body[data-ds-dark-theme] .vfsm-page {
       }
 
       const onPointerCancel = () => {
+        const canceled = drag.current
+        if (canceled !== null && canceled.kind === 'guard') {
+          const key = canceled.fsmId + '\u0000' + canceled.guardKey
+          const next = { ...guardLayouts }
+          if (canceled.previousEntry === null || canceled.previousEntry === undefined) delete next[key]
+          else next[key] = canceled.previousEntry
+          setGuardLayouts(next)
+          sessionState.guardLayouts = next
+        }
         drag.current = null
       }
 
@@ -4518,8 +7650,37 @@ body[data-ds-dark-theme] .vfsm-page {
         const state = drag.current
         drag.current = null
         if (state === null) return
+        if (state.kind === 'guard') {
+          if (state.moved) {
+            const previous = normalizeGuardLayoutEntry(state.previousEntry)
+            const next = normalizeGuardLayoutEntry(state.nextEntry)
+            if (JSON.stringify(previous) !== JSON.stringify(next)) {
+              const entry = {
+                kind: 'guard',
+                fsmId: state.fsmId,
+                guardKey: state.guardKey,
+                previous,
+                next,
+              }
+              setRouteHistory((previousHistory) => {
+                const nextHistory = previousHistory.concat([entry])
+                sessionState.routeHistory = nextHistory
+                return nextHistory
+              })
+            }
+          }
+          return
+        }
         if (state.kind === 'node') {
           if (!state.moved) {
+            if (pendingGuard !== null) {
+              choosePendingGuardTarget(state.name)
+              return
+            }
+            if (pendingLink !== null) {
+              choosePendingState(state.name)
+              return
+            }
             selectState(state.name)
             return
           }
@@ -4576,6 +7737,9 @@ body[data-ds-dark-theme] .vfsm-page {
           return
         }
         if (state.moved) return
+        // While a link or reset/set arrow is being created, clicks pick target
+        // boxes and must not clear the pending state.
+        if (pendingLink !== null || pendingGuard !== null) return
         // Pointer capture retargets the event to the canvas, so resolve the
         // glyph under the pointer explicitly before toggling the selection.
         const activeDocument = eventDocument()
@@ -4583,6 +7747,7 @@ body[data-ds-dark-theme] .vfsm-page {
         if (element === null || element === undefined || element.closest === undefined) {
           setSelected(null)
           setSelectedEdge(null)
+          setSelectedGuard(null)
           return
         }
         const stateTarget = element.closest('[data-state]')
@@ -4603,15 +7768,21 @@ body[data-ds-dark-theme] .vfsm-page {
         }
         setSelected(null)
         setSelectedEdge(null)
+        setSelectedGuard(null)
       }
 
       const selectEdge = (fsmId, from, to) => {
         setSelectedEdge({ fsmId, from, to })
+        setSelectedGuard(null)
+        setSelected(null)
+        setEditNote('')
       }
 
       const selectState = (name) => {
         setSelectedEdge(null)
+        setSelectedGuard(null)
         setSelected(previous => (previous === name ? null : name))
+        setEditNote('')
       }
 
       const selectFsm = (index) => {
@@ -4621,6 +7792,11 @@ body[data-ds-dark-theme] .vfsm-page {
         sessionState.fsmIndex = index
         setSelected(null)
         setSelectedEdge(null)
+        setSelectedGuard(null)
+        setPendingLink(null)
+        setPendingGuard(null)
+        setGuardDraft('')
+        setEditNote('')
       }
 
       const showAll = () => {
@@ -4628,6 +7804,11 @@ body[data-ds-dark-theme] .vfsm-page {
         sessionState.viewAll = true
         setSelected(null)
         setSelectedEdge(null)
+        setSelectedGuard(null)
+        setPendingLink(null)
+        setPendingGuard(null)
+        setGuardDraft('')
+        setEditNote('')
       }
 
       const toggleTable = () => {
@@ -4647,12 +7828,30 @@ body[data-ds-dark-theme] .vfsm-page {
         sessionState.edgeModes = {}
       }
 
+      const toggleLayoutStyle = () => {
+        setLayoutStyle((value) => {
+          const next = value === 'star' ? 'layered' : 'star'
+          sessionState.layoutStyle = next
+          return next
+        })
+        setSelected(null)
+        setSelectedEdge(null)
+        setSelectedGuard(null)
+        setPendingLink(null)
+        setPendingGuard(null)
+        setGuardDraft('')
+        setEditNote('')
+      }
+
       const toggleEdgeLabel = (fsmId, from, to) => {
         const key = fsmId + '\u0000' + transitionKey(from, to)
+        const target = fsms.find(entry => entry.id === fsmId)
+        const currentModes = target === undefined
+          ? {}
+          : edgeModeMap(target, numbering, edgeModes, buildConditionNumbering(target))
+        const effective = currentModes[transitionKey(from, to)] || (numbering ? 'number' : 'text')
         setEdgeModes((previous) => {
           const next = { ...previous }
-          const globalMode = numbering ? 'number' : 'text'
-          const effective = next[key] === undefined ? globalMode : next[key]
           next[key] = effective === 'number' ? 'text' : 'number'
           sessionState.edgeModes = next
           return next
@@ -4778,6 +7977,52 @@ body[data-ds-dark-theme] .vfsm-page {
         setStandaloneRoot(null)
       }
 
+      const applyAllEdgeShapes = (shape) => {
+        if (fsms.length === 0) return
+        const nextStyles = { ...edgeStyles }
+        for (const fsm of fsms) {
+          for (const transition of fsm.transitions) {
+            const key = fsm.id + '\u0000' + transitionKey(transition.from, transition.to)
+            const entry = { ...(nextStyles[key] === undefined ? {} : nextStyles[key]) }
+            if (shape === 'auto' || shape === '') delete entry.shape
+            else entry.shape = shape
+            if (Object.keys(entry).length === 0) delete nextStyles[key]
+            else nextStyles[key] = entry
+          }
+        }
+        setEdgeStyles(nextStyles)
+        sessionState.edgeStyles = nextStyles
+        // A global shape change re-layouts and re-routes the whole file: drop
+        // manual box positions, bends, connection points and label placements.
+        const nextNodeOffsets = {}
+        const nextRouteOffsets = {}
+        const nextConnections = {}
+        const nextPlacements = {}
+        const nextGuardLayouts = {}
+        setNodeOffsets(nextNodeOffsets)
+        sessionState.nodeOffsets = nextNodeOffsets
+        setRouteOffsets(nextRouteOffsets)
+        sessionState.routeOffsets = nextRouteOffsets
+        setConnectionOffsets(nextConnections)
+        sessionState.connectionOffsets = nextConnections
+        setLabelPlacements(nextPlacements)
+        sessionState.labelPlacements = nextPlacements
+        setGuardLayouts(nextGuardLayouts)
+        sessionState.guardLayouts = nextGuardLayouts
+        setNodeHistory([])
+        sessionState.nodeHistory = []
+        setRouteHistory([])
+        sessionState.routeHistory = []
+        setSelected(null)
+        setSelectedEdge(null)
+        setSelectedGuard(null)
+        setPendingLink(null)
+        setPendingGuard(null)
+        setGuardDraft('')
+        setLinkDraft('')
+        setEditNote('')
+        window.setTimeout(() => { if (fitRef.current !== null) fitRef.current() }, 0)
+      }
       const resetRouteOffsets = () => {
         if (current === null) return
         const prefix = current.id + '\u0000'
@@ -4799,6 +8044,12 @@ body[data-ds-dark-theme] .vfsm-page {
         }
         setLabelPlacements(placements)
         sessionState.labelPlacements = placements
+        const guardEntries = {}
+        for (const [key, value] of Object.entries(guardLayouts)) {
+          if (!key.startsWith(prefix)) guardEntries[key] = value
+        }
+        setGuardLayouts(guardEntries)
+        sessionState.guardLayouts = guardEntries
         const history = routeHistory.filter(entry => entry.fsmId !== current.id)
         setRouteHistory(history)
         sessionState.routeHistory = history
@@ -4812,13 +8063,24 @@ body[data-ds-dark-theme] .vfsm-page {
         }
         if (index < 0) return
         const entry = routeHistory[index]
+        const history = routeHistory.filter((_, position) => position !== index)
+        if (entry.kind === 'guard') {
+          const key = entry.fsmId + '\u0000' + entry.guardKey
+          const next = { ...guardLayouts }
+          if (entry.previous === null || entry.previous === undefined) delete next[key]
+          else next[key] = entry.previous
+          setGuardLayouts(next)
+          sessionState.guardLayouts = next
+          setRouteHistory(history)
+          sessionState.routeHistory = history
+          return
+        }
         const key = routeKeyFor(entry.fsmId, entry.from, entry.to)
         const next = { ...routeOffsets }
         if (entry.previous === null) delete next[key]
         else next[key] = { x: entry.previous.x, y: entry.previous.y }
         setRouteOffsets(next)
         sessionState.routeOffsets = next
-        const history = routeHistory.filter((_, position) => position !== index)
         setRouteHistory(history)
         sessionState.routeHistory = history
       }
@@ -4855,13 +8117,15 @@ body[data-ds-dark-theme] .vfsm-page {
       const downloadSvgFor = (targetFsm, targetDiagram) => {
         if (targetFsm === null || targetDiagram === null) return
         const info = buildConditionNumbering(targetFsm)
-        const modes = edgeModeMap(targetFsm, numbering, edgeModes)
+        const modes = edgeModeMap(targetFsm, numbering, edgeModes, info)
         const markup = svgDocument(targetDiagram, {
           colors: readThemeColors(),
           selected: '',
           labels: { reset: t('resetTag'), diagram: t('diagram'), legend: t('legendTitle') },
           numbered: numbering,
           numberMap: info.numberMap,
+          edgeNumbers: info.edgeNumbers,
+          fallbackNumbers: info.fallbackNumbers,
           edgeModes: modes,
           edgeStyles: edgeStyleMap(targetFsm, edgeStyles),
           palette: readEdgePalette(),
@@ -4884,12 +8148,14 @@ body[data-ds-dark-theme] .vfsm-page {
         fileName,
         mode,
         numbering,
+        layoutStyle,
         edgeModes,
         edgeStyles,
         routeOffsets,
         nodeOffsets,
         connectionOffsets,
         labelPlacements,
+        guardLayouts,
         tableSynced,
         fsmIndex,
         showTable,
@@ -5021,6 +8287,12 @@ body[data-ds-dark-theme] .vfsm-page {
           current.style === 'three' ? t('threeSeg') : t('twoSeg')))
         if (current.clock !== null) statusTags.push(h('span', { className: 'vfsm-tag', key: 'clock' }, t('clock'), ' ', h('strong', null, current.clock)))
         if (current.resetSignal !== null) statusTags.push(h('span', { className: 'vfsm-tag', key: 'reset' }, t('reset'), ' ', h('strong', null, current.resetSignal)))
+        if (Array.isArray(current.priorityResets)) {
+          current.priorityResets.forEach((guard, index) => {
+            statusTags.push(h('span', { className: 'vfsm-tag', key: 'priority-' + index },
+              t('priorityLabel'), ' ', h('strong', null, guard.condition), ' → ', guard.state))
+          })
+        }
         statusTags.push(h('span', { className: 'vfsm-hint-inline vfsm-muted', key: 'hint' }, t('selectHint')))
       }
 
@@ -5104,11 +8376,13 @@ body[data-ds-dark-theme] .vfsm-page {
           field(t('resetName'), table.reset, value => setTableField('reset', value))),
         h('div', { className: 'vfsm-rows' },
           h('div', { className: 'vfsm-row vfsm-row-head' },
+            h('span', null, t('colIndex')),
             h('span', null, t('colFrom')),
             h('span', null, t('colCond')),
             h('span', null, t('colTo')),
             h('span', null, '')),
           table.rows.map((row, index) => h('div', { className: 'vfsm-row', key: 'row-' + index },
+            h('span', { className: 'vfsm-row-index', title: t('colIndex') }, String(index + 1)),
             h('input', {
               className: 'vfsm-input', value: row.from, spellCheck: false,
               'aria-label': t('colFrom') + ' ' + (index + 1),
@@ -5205,9 +8479,48 @@ body[data-ds-dark-theme] .vfsm-page {
             'aria-pressed': numbering,
             onClick: toggleNumbering,
           }, t('labelNumber')),
-          allView
-            ? null
-            : h('button', { type: 'button', className: 'vfsm-btn vfsm-btn-sm', onClick: toggleTable, disabled: current === null }, showTable ? t('hideTable') : t('table')),
+          h('button', {
+            type: 'button',
+            className: 'vfsm-btn vfsm-btn-sm' + (layoutStyle === 'star' ? ' is-on' : ''),
+            'aria-pressed': layoutStyle === 'star',
+            title: t('starLayoutHint'),
+            onClick: toggleLayoutStyle,
+          }, t('starLayout')),
+          h('label', { className: 'vfsm-all-shapes', title: t('allEdgeShapesHint') },
+            h('span', { className: 'vfsm-edge-style-label' }, t('allEdgeShapes')),
+            h('select', {
+              className: 'vfsm-select vfsm-all-shapes-select',
+              value: allShapeValue,
+              disabled: fsms.length === 0,
+              'aria-label': t('allEdgeShapes'),
+              title: t('allEdgeShapesHint'),
+              onChange: event => applyAllEdgeShapes(event.target.value),
+            },
+            allShapeValue === 'mixed'
+              ? h('option', { value: 'mixed', disabled: true }, t('edgeShapeMixed'))
+              : null,
+            h('option', { value: 'auto' }, t('edgeShapeAuto')),
+            h('option', { value: 'curve' }, t('edgeShapeCurve')),
+            h('option', { value: 'straight' }, t('edgeShapeStraight')),
+            h('option', { value: 'rounded' }, t('edgeShapeRounded')))),
+          h('button', {
+            type: 'button',
+            className: 'vfsm-btn vfsm-btn-sm',
+            disabled: current === null || allView || pendingLink !== null,
+            onClick: addState,
+          }, t('addState')),
+          h('button', {
+            type: 'button',
+            className: 'vfsm-btn vfsm-btn-sm',
+            disabled: current === null || allView || pendingLink !== null,
+            onClick: startNewLink,
+          }, t('addLink')),
+          h('button', {
+            type: 'button',
+            className: 'vfsm-btn vfsm-btn-sm',
+            disabled: current === null || allView || pendingLink !== null,
+            onClick: startNewGuard,
+          }, t('addPriorityReset')),
           h('button', {
             type: 'button',
             className: 'vfsm-btn vfsm-btn-sm',
@@ -5226,7 +8539,7 @@ body[data-ds-dark-theme] .vfsm-page {
             type: 'button',
             className: 'vfsm-btn vfsm-btn-sm',
             disabled: current === null
-              || ![routeOffsets, connectionOffsets, labelPlacements]
+              || ![routeOffsets, connectionOffsets, labelPlacements, guardLayouts]
                 .some(store => Object.keys(store).some(key => key.startsWith(current.id + '\u0000'))),
             onClick: resetRouteOffsets,
           }, t('resetRoutes')),
@@ -5244,7 +8557,12 @@ body[data-ds-dark-theme] .vfsm-page {
           }, isFullscreen ? t('exitFullscreen') : t('fullscreen')),
           allView || current === null
             ? null
-            : h('button', { type: 'button', className: 'vfsm-btn vfsm-btn-sm vfsm-btn-primary', onClick: () => downloadSvgFor(current, diagram) }, t('download'))))
+            : h('button', {
+              type: 'button',
+              className: 'vfsm-btn vfsm-btn-sm vfsm-btn-primary',
+              disabled: pendingLink !== null,
+              onClick: () => downloadSvgFor(current, diagram),
+            }, t('download'))))
 
       const miniCards = allCards.map((card, cardIndex) => {
         const head = h('div', { className: 'vfsm-mini-head' },
@@ -5273,6 +8591,8 @@ body[data-ds-dark-theme] .vfsm-page {
       const singleViewBody = h('div', {
         className: 'vfsm-canvas',
         ref: viewport,
+        tabIndex: 0,
+        onKeyDown: onCanvasKeyDown,
         onPointerDown,
         onPointerMove,
         onPointerUp,
@@ -5291,23 +8611,16 @@ body[data-ds-dark-theme] .vfsm-page {
         ? h('div', { className: 'vfsm-meta' },
           h('span', { className: 'vfsm-tag vfsm-tag-accent', key: 'all' }, t('fsmCount', { count: fsms.length })),
           h('span', { className: 'vfsm-hint-inline vfsm-muted', key: 'hint' }, t('selectHint')))
-        : (current === null ? null : h('div', { className: 'vfsm-meta' }, statusTags))
+        : (current === null
+          ? null
+          : h('div', { className: 'vfsm-meta' }, statusTags,
+            editNote === '' ? null : h('span', { className: 'vfsm-edit-note', key: 'edit-note' }, editNote)))
 
       const warningBar = warnings.length > 0
         ? h('div', { className: 'vfsm-warnings' }, warnings.slice(0, 4).map((warning, index) => {
           const text = warningText(warning)
           return h('div', { key: index, title: text }, t('warning') + ': ' + text)
         }))
-        : null
-
-      const stateTableView = !allView && current !== null && showTable
-        ? h('div', { className: 'vfsm-table-wrap' },
-          h('table', { className: 'vfsm-table' },
-            h('thead', null, h('tr', null,
-              h('th', null, t('stState')),
-              h('th', null, t('encoding')),
-              h('th', null, t('stTransitions')))),
-            h('tbody', null, tableRows)))
         : null
 
       const styledEdgeIndex = selectedEdge !== null && current !== null && !allView
@@ -5320,10 +8633,45 @@ body[data-ds-dark-theme] .vfsm-page {
       const styledEdgeColorValue = styledEdgeStyle.color !== undefined
         ? styledEdgeStyle.color
         : LIGHT_EDGE_PALETTE[styledEdgePaletteIndex]
-      const edgeStylePanel = styledEdgeIndex >= 0
+      const edgeStylePanel = styledEdgeIndex >= 0 && pendingLink === null && pendingGuard === null
         ? h('div', { className: 'vfsm-edge-style' },
           h('span', { className: 'vfsm-edge-style-title' },
             t('edgeStyle') + ': ' + selectedEdge.from + ' → ' + selectedEdge.to),
+          h('span', { className: 'vfsm-edge-style-label' }, t('conditionText')),
+          h('input', {
+            className: 'vfsm-input vfsm-edge-input',
+            value: edgeDraft,
+            spellCheck: false,
+            placeholder: t('conditionPlaceholder'),
+            'aria-label': t('conditionText'),
+            onChange: event => setEdgeDraft(event.target.value),
+            onBlur: commitEdgeText,
+            onKeyDown: (event) => {
+              if (event.key === 'Enter') {
+                event.preventDefault()
+                commitEdgeText()
+              } else if (event.key === 'Escape') {
+                event.preventDefault()
+                setEdgeDraft(selectedTransitionText)
+                event.currentTarget.blur()
+              }
+            },
+          }),
+          h('button', {
+            type: 'button',
+            className: 'vfsm-btn vfsm-btn-sm',
+            onClick: startRelink,
+          }, t('disconnectEdge')),
+          h('button', {
+            type: 'button',
+            className: 'vfsm-btn vfsm-btn-sm',
+            onClick: () => deleteEdge(selectedEdge.from, selectedEdge.to),
+          }, t('deleteEdge')),
+          h('button', {
+            type: 'button',
+            className: 'vfsm-btn vfsm-btn-sm',
+            onClick: regenerateSelectedEdge,
+          }, t('regenerateEdge')),
           h('span', { className: 'vfsm-edge-style-label' }, t('edgeColor')),
           h('span', { className: 'vfsm-swatches' },
             LIGHT_EDGE_PALETTE.map((color, index) => h('button', {
@@ -5378,16 +8726,225 @@ body[data-ds-dark-theme] .vfsm-page {
           }, t('edgeStyleClear')))
         : null
 
+      const stateEditor = !allView && pendingLink === null && pendingGuard === null && current !== null && selectedState !== null && selectedEdge === null
+        ? h('div', { className: 'vfsm-edge-style vfsm-state-edit' },
+          h('span', { className: 'vfsm-edge-style-title' }, t('stateBox') + ': ' + selectedState.name),
+          h('span', { className: 'vfsm-edge-style-label' }, t('stateName')),
+          h('input', {
+            className: 'vfsm-input vfsm-state-input',
+            value: stateDraft,
+            spellCheck: false,
+            'aria-label': t('stateName'),
+            onChange: event => setStateDraft(event.target.value),
+            onBlur: commitStateName,
+            onKeyDown: (event) => {
+              if (event.key === 'Enter') {
+                event.preventDefault()
+                commitStateName()
+              } else if (event.key === 'Escape') {
+                event.preventDefault()
+                setStateDraft(selectedState.name)
+                event.currentTarget.blur()
+              }
+            },
+          }),
+          h('span', { className: 'vfsm-edge-style-label' },
+            t('encoding') + ': ' + (selectedState.encoding === '' ? '—' : selectedState.encoding)),
+          h('button', {
+            type: 'button',
+            className: 'vfsm-btn vfsm-btn-sm',
+            onClick: startNewLink,
+          }, t('addLink')),
+          h('button', {
+            type: 'button',
+            className: 'vfsm-btn vfsm-btn-sm',
+            onClick: startNewGuard,
+          }, t('addPriorityReset')),
+          h('button', {
+            type: 'button',
+            className: 'vfsm-btn vfsm-btn-sm',
+            onClick: () => deleteState(selectedState.name),
+          }, t('deleteState')))
+        : null
+      const newLinkReady = pendingActive && pendingLink !== null && pendingLink.mode === 'new'
+        && pendingLink.from !== null && pendingLink.to !== null
+      const linkPanel = pendingActive
+        ? h('div', { className: 'vfsm-edge-style vfsm-link-edit' },
+          h('span', { className: 'vfsm-edge-style-title' },
+            pendingLink.mode === 'relink' ? t('relinkTitle') : t('newLinkTitle')),
+          h('span', { className: 'vfsm-link-path' },
+            (pendingLink.from === null ? t('linkSource') : pendingLink.from)
+            + ' → ' + (pendingLink.to === null ? t('linkTarget') : pendingLink.to)),
+          newLinkReady ? h('span', { className: 'vfsm-edge-style-label' }, t('conditionText')) : null,
+          newLinkReady ? h('input', {
+            ref: linkInput,
+            className: 'vfsm-input vfsm-edge-input',
+            value: linkDraft,
+            spellCheck: false,
+            placeholder: t('conditionPlaceholder'),
+            'aria-label': t('conditionText'),
+            onChange: event => setLinkDraft(event.target.value),
+            onKeyDown: (event) => {
+              if (event.key === 'Enter') {
+                event.preventDefault()
+                commitPendingLink()
+              } else if (event.key === 'Escape') {
+                event.preventDefault()
+                cancelPendingLink()
+              }
+            },
+          }) : null,
+          h('button', {
+            type: 'button',
+            className: 'vfsm-btn vfsm-btn-sm vfsm-btn-primary',
+            disabled: pendingLink.from === null || pendingLink.to === null,
+            onClick: commitPendingLink,
+          }, pendingLink.mode === 'new' ? t('commitLinkEnter') : t('commitLink')),
+          h('button', {
+            type: 'button',
+            className: 'vfsm-btn vfsm-btn-sm',
+            onClick: cancelPendingLink,
+          }, t('cancelLink')),
+          h('span', { className: 'vfsm-hint vfsm-muted' },
+            t(pendingLink.mode === 'relink'
+              ? 'relinkHint'
+              : (pendingLink.from !== null && pendingLink.to !== null ? 'newLinkConditionHint' : 'linkHint'))))
+        : null
+      const selectedGuardCurrent = !allView && current !== null && selectedGuard !== null
+        && selectedGuard.fsmId === current.id
+        ? (selectedGuard.kind === 'reset'
+          ? (current.resetState === null || current.resetState === undefined
+            ? null
+            : {
+              kind: 'reset',
+              index: 0,
+              state: current.resetState,
+              condition: current.resetCondition || current.resetSignal || '',
+            })
+          : (guardListOf(current)[selectedGuard.index] === undefined
+            ? null
+            : {
+              kind: 'priority',
+              index: selectedGuard.index,
+              state: guardListOf(current)[selectedGuard.index].state,
+              condition: guardListOf(current)[selectedGuard.index].condition || '',
+            }))
+        : null
+      const pendingGuardActive = pendingGuard !== null && current !== null && pendingGuard.fsmId === current.id
+      const pendingGuardPanel = pendingGuardActive
+        ? h('div', { className: 'vfsm-edge-style vfsm-link-edit vfsm-guard-pending' },
+          h('span', { className: 'vfsm-edge-style-title' }, t('addPriorityReset')),
+          h('span', { className: 'vfsm-link-path' },
+            pendingGuard.target === null
+              ? t('priorityPickTarget')
+              : t('priorityTargetState') + ': ' + pendingGuard.target),
+          pendingGuard.target === null ? null : h('span', { className: 'vfsm-edge-style-label' }, t('conditionText')),
+          pendingGuard.target === null ? null : h('input', {
+            ref: guardInput,
+            className: 'vfsm-input vfsm-edge-input vfsm-guard-input',
+            value: guardDraft,
+            spellCheck: false,
+            placeholder: t('priorityConditionPlaceholder'),
+            'aria-label': t('conditionText'),
+            onChange: event => setGuardDraft(event.target.value),
+            onKeyDown: (event) => {
+              if (event.key === 'Enter') {
+                event.preventDefault()
+                commitPendingGuard()
+              } else if (event.key === 'Escape') {
+                event.preventDefault()
+                cancelPendingGuard()
+              }
+            },
+          }),
+          h('button', {
+            type: 'button',
+            className: 'vfsm-btn vfsm-btn-sm vfsm-btn-primary',
+            disabled: pendingGuard.target === null,
+            onClick: commitPendingGuard,
+          }, t('addPriorityReset')),
+          h('button', {
+            type: 'button',
+            className: 'vfsm-btn vfsm-btn-sm',
+            onClick: cancelPendingGuard,
+          }, t('cancelLink')),
+          h('span', { className: 'vfsm-hint vfsm-muted' }, t('priorityAddHint')))
+        : null
+      const guardPanel = !allView && pendingLink === null && pendingGuard === null
+        && selectedGuard !== null && selectedGuardCurrent !== null
+        ? h('div', { className: 'vfsm-edge-style vfsm-guard-edit' },
+          h('span', { className: 'vfsm-edge-style-title' },
+            (selectedGuard.kind === 'reset' ? t('resetTag') : t('priorityLabel'))
+            + ': ' + selectedGuardCurrent.condition + ' → ' + selectedGuardCurrent.state),
+          h('span', { className: 'vfsm-edge-style-label' }, t('priorityTargetState')),
+          h('select', {
+            className: 'vfsm-select vfsm-guard-target',
+            value: selectedGuardCurrent.state,
+            'aria-label': t('priorityTargetState'),
+            onChange: event => setGuardTarget(selectedGuard, event.target.value),
+          }, current.states.map(state => h('option', { key: state.name, value: state.name }, state.name))),
+          selectedGuard.kind === 'priority'
+            ? h('span', { className: 'vfsm-edge-style-label' }, t('conditionText'))
+            : h('span', { className: 'vfsm-edge-style-label' },
+              t('resetCondition') + ': ' + (selectedGuardCurrent.condition === '' ? '—' : selectedGuardCurrent.condition)),
+          selectedGuard.kind === 'priority'
+            ? h('input', {
+              className: 'vfsm-input vfsm-edge-input vfsm-guard-input',
+              value: guardDraft,
+              spellCheck: false,
+              placeholder: t('priorityConditionPlaceholder'),
+              'aria-label': t('conditionText'),
+              onChange: event => setGuardDraft(event.target.value),
+              onBlur: () => {
+                if (guardCancelRef.current) {
+                  guardCancelRef.current = false
+                  return
+                }
+                commitGuardCondition(selectedGuard)
+              },
+              onKeyDown: (event) => {
+                if (event.key === 'Enter') {
+                  event.preventDefault()
+                  commitGuardCondition(selectedGuard)
+                } else if (event.key === 'Escape') {
+                  event.preventDefault()
+                  guardCancelRef.current = true
+                  setGuardDraft(selectedGuardCurrent.condition)
+                  event.currentTarget.blur()
+                }
+              },
+            })
+            : null,
+          selectedGuard.kind === 'priority'
+            ? h('button', {
+              type: 'button',
+              className: 'vfsm-btn vfsm-btn-sm',
+              onClick: () => commitGuardCondition(selectedGuard),
+            }, t('applyCondition'))
+            : null,
+          selectedGuard.kind === 'priority'
+            ? h('button', {
+              type: 'button',
+              className: 'vfsm-btn vfsm-btn-sm',
+              onClick: () => deleteGuard(selectedGuard),
+            }, t('priorityDelete'))
+            : null,
+          h('span', { className: 'vfsm-hint vfsm-muted' }, t('priorityMoveHint')))
+        : null
+
       const viewBody = h('div', {
         className: 'vfsm-pane vfsm-view' + (isFullscreen ? ' is-fullscreen' : ''),
         ref: viewPane,
       },
         viewHead,
         metaBar,
+        linkPanel,
+        pendingGuardPanel,
+        guardPanel,
         edgeStylePanel,
+        stateEditor,
         allView ? allViewBody : singleViewBody,
-        warningBar,
-        stateTableView)
+        warningBar)
 
       const pageElement = h('div', { className: 'vfsm-page' },
         h('style', null, PAGE_CSS),
@@ -5460,6 +9017,7 @@ body[data-ds-dark-theme] .vfsm-page {
       mode: 'code',
       viewAll: false,
       numbering: false,
+      layoutStyle: 'layered',
       edgeModes: {},
       edgeStyles: {},
       routeOffsets: {},
@@ -5468,6 +9026,7 @@ body[data-ds-dark-theme] .vfsm-page {
       nodeHistory: [],
       connectionOffsets: {},
       labelPlacements: {},
+      guardLayouts: {},
       showVerilog: true,
       tableSynced: false,
       table: createDefaultTable(),
@@ -5609,6 +9168,11 @@ body[data-ds-dark-theme] .vfsm-page {
         svgDocument,
         wrapLabel,
         buildConditionNumbering,
+        edgeModeMap,
+        legendForEdgeModes,
+        edgeDisplayLabels,
+        branchRowsFromFsm,
+        normalizeTransitionPriorities,
         tableFromFsm,
         generateVerilogFromTable,
         parseTransitionTableText,
