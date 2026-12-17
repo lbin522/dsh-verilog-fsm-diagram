@@ -3621,6 +3621,7 @@ body[data-ds-dark-theme] .vfsm-page {
       }
 
       const loadSample = () => {
+        fileHandleRef.current = null
         switchMode('code')
         setFsmIndex(0)
         sessionState.fsmIndex = 0
@@ -3628,6 +3629,7 @@ body[data-ds-dark-theme] .vfsm-page {
       }
 
       const clearSource = () => {
+        fileHandleRef.current = null
         setFsmIndex(0)
         sessionState.fsmIndex = 0
         changeCode('', '')
@@ -4256,19 +4258,33 @@ body[data-ds-dark-theme] .vfsm-page {
           const platform = document.documentElement.getAttribute('data-platform')
           if (platform !== null) popup.document.documentElement.setAttribute('data-platform', platform)
           const computed = window.getComputedStyle(sourceBody)
-          for (const token of ['--dsw-alias-bg-base', '--dsw-alias-bg-layer-1', '--dsw-alias-bg-layer-2',
+          const tokens = ['--dsw-alias-bg-base', '--dsw-alias-bg-layer-1', '--dsw-alias-bg-layer-2',
             '--dsw-alias-border-l1', '--dsw-alias-border-l2', '--dsw-alias-label-primary',
-            '--dsw-alias-label-secondary', '--dsw-alias-brand-primary']) {
+            '--dsw-alias-label-secondary', '--dsw-alias-brand-primary',
+            '--dsw-alias-button-primary-fill', '--dsw-alias-label-primary-foreground',
+            '--dsw-alias-state-error-primary', '--dsw-alias-state-idle-primary',
+            '--dsw-alias-state-warn-primary']
+          for (const token of tokens) {
             const value = computed.getPropertyValue(token)
             if (value !== '') targetBody.style.setProperty(token, value)
+          }
+          for (let index = 0; index < computed.length; index += 1) {
+            const name = computed[index]
+            if (name.startsWith('--dsw-')) {
+              const value = computed.getPropertyValue(name)
+              if (value !== '') targetBody.style.setProperty(name, value)
+            }
           }
         }
         const root = popup.document.getElementById('vfsm-standalone-root')
         standaloneWin.current = popup
-        popup.addEventListener('beforeunload', () => {
-          standaloneWin.current = null
+        const restorePage = () => {
+          if (standaloneWin.current === popup) standaloneWin.current = null
           setStandaloneRoot(null)
-        })
+        }
+        popup.addEventListener('beforeunload', restorePage)
+        popup.addEventListener('pagehide', restorePage)
+        popup.addEventListener('unload', restorePage)
         popup.addEventListener('resize', () => { if (fitRef.current !== null) fitRef.current() })
         try { popup.focus() } catch (error) { /* ignore */ }
         setPopupError('')
