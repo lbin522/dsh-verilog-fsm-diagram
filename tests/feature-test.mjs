@@ -424,6 +424,21 @@ const pathHitsRect = (points, rect, margin) => {
   return false
 }
 const cleanDiagram = layoutFsm(cleanFsm)
+for (const edge of cleanDiagram.edges) {
+  if (edge.from === edge.to || !Array.isArray(edge.points)) continue
+  const bends = Math.max(0, edge.points.length - 2)
+  assert.ok(bends <= 2, `edge ${edge.from}->${edge.to} has ${bends} bends (limit 2): ` + JSON.stringify(edge.points))
+  for (let index = 1; index < edge.points.length - 1; index += 1) {
+    const previous = edge.points[index - 1]
+    const corner = edge.points[index]
+    const next = edge.points[index + 1]
+    const ax = previous.x - corner.x; const ay = previous.y - corner.y
+    const bx = next.x - corner.x; const by = next.y - corner.y
+    const cosine = (ax * bx + ay * by) / ((Math.hypot(ax, ay) || 1) * (Math.hypot(bx, by) || 1))
+    const angle = Math.acos(Math.max(-1, Math.min(1, cosine))) * 180 / Math.PI
+    assert.ok(angle <= 90.5, `corner on ${edge.from}->${edge.to} is ${angle.toFixed(1)} degrees (limit 90)`)
+  }
+}
 const cleanPaths = cleanDiagram.edges.map(edge => sampleEdgePath(edge.path))
 cleanDiagram.edges.forEach((edge, edgeIndex) => {
   cleanDiagram.nodes.forEach((node) => {

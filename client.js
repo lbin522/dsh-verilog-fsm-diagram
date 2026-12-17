@@ -1978,42 +1978,131 @@ window.__ModuleLoader__.load({
         })
       }
 
-      // Forward edges (with dummy waypoints) and back edges.
+      const horizontalRowClear = (y, x1, x2, excludeIds) => {
+        const left = Math.min(x1, x2)
+        const right = Math.max(x1, x2)
+        for (const node of realNodes) {
+          if (excludeIds.indexOf(node.id) >= 0) continue
+          if (y < node.y - 2 || y > node.y + node.height + 2) continue
+          if (right < node.x - 2 || left > node.x + node.width + 2) continue
+          return false
+        }
+        return true
+      }
+
+      const verticalColumnClear = (x, y1, y2, excludeIds) => {
+        const top = Math.min(y1, y2)
+        const bottom = Math.max(y1, y2)
+        for (const node of realNodes) {
+          if (excludeIds.indexOf(node.id) >= 0) continue
+          if (x < node.x - 2 || x > node.x + node.width + 2) continue
+          if (bottom < node.y - 2 || top > node.y + node.height + 2) continue
+          return false
+        }
+        return true
+      }
+
+      // Plan a side channel for a long forward or back edge. Prefer a 2-bend
+      // route with 90 degree corners: H-V-H through a side channel, then V-H-V
+      // through a row gap. Only when other boxes block every 2-bend option fall
+      // back to the 4-bend orthogonal gap route (still 90 degree corners).
+      const planSideRoute = (edge, source, target, kind, preferredRight, channelXFor, sequence) => {
+        const connection = connectionOverride(edge)
+        const customFrom = connection !== null && connection.fromAngle !== undefined
+        const customTo = connection !== null && connection.toAngle !== undefined
+        let sideRight = preferredRight
+        let points = null
+        let channelIndices = [1, 2]
+        if (!customFrom && !customTo) {
+          for (const right of [preferredRight, !preferredRight]) {
+            const candidateX = channelXFor(right)
+            const startSide = { x: right ? source.x + source.width : source.x, y: source.cy }
+            const endSide = { x: right ? target.x + target.width : target.x, y: target.cy }
+            if (horizontalRowClear(source.cy, startSide.x, candidateX, [source.id, target.id])
+              && horizontalRowClear(target.cy, candidateX, endSide.x, [source.id, target.id])) {
+              sideRight = right
+              points = [startSide, { x: candidateX, y: source.cy }, { x: candidateX, y: target.cy }, endSide]
+              channelIndices = [1, 2]
+              break
+            }
+          }
+        }
+        if (points !== null) return { sideRight, points, channelIndices, mode: 'channel' }
+        sideRight = preferredRight
+        const sideX = channelXFor(sideRight)
+        const lane = 14 + (sequence % 5) * 14
+        const defaultStart = kind === 'long'
+          ? { x: source.cx, y: source.y + source.height }
+          : { x: source.cx, y: source.y }
+        const defaultEnd = kind === 'long'
+          ? { x: target.cx, y: target.y }
+          : { x: target.cx, y: target.y + target.height }
+        if (!customFrom && !customTo) {
+          const laneCandidates = kind === 'long'
+            ? [source.y + source.height + lane, target.y - lane]
+            : [source.y - lane, target.y + target.height + lane]
+          for (const laneY of laneCandidates) {
+            if (!verticalColumnClear(defaultStart.x, defaultStart.y, laneY, [source.id, target.id])) continue
+            if (!verticalColumnClear(defaultEnd.x, laneY, defaultEnd.y, [source.id, target.id])) continue
+            return {
+              sideRight,
+              points: [
+                defaultStart,
+                { x: defaultStart.x, y: laneY },
+                { x: defaultEnd.x, y: laneY },
+                defaultEnd,
+              ],
+              channelIndices: [],
+              mode: 'bend',
+            }
+          }
+        }
+        const start = customFrom ? boxAnchorAtAngle(source, connection.fromAngle) : defaultStart
+        const end = customTo ? boxAnchorAtAngle(target, connection.toAngle) : defaultEnd
+        const exitY = kind === 'long' ? source.y + source.height + lane : source.y - lane
+        const enterY = kind === 'long' ? target.y - lane : target.y + target.height + lane
+        return {
+          sideRight,
+          points: [
+            start,
+            { x: start.x, y: exitY },
+            { x: sideX, y: exitY },
+            { x: sideX, y: enterY },
+            { x: target.cx, y: enterY },
+            end,
+          ],
+          channelIndices: [2, 3],
+          mode: 'channel',
+        }
+      }
+
+      // Forward edges and back edges.
       edges.forEach((edge, edgeIndex) => {
         const source = nodes.get(edge.from)
         const target = nodes.get(edge.to)
         const box = labelBox(edge)
         const rankDelta = rank.get(edge.to) - rank.get(edge.from)
         if (!backEdges.has(edgeIndex) && rankDelta > 1) {
-          // Long forward edges are routed through a side channel instead of
-          // hundreds of waypoints, so dense state machines stay fast to lay out.
-          const sideRight = (source.cx + target.cx) / 2 >= graphCenter
+          // Long forward edges are routed around the outside instead of
+          // through intermediate node rows, so dense state machines stay fast
+          // to lay out and no edge crosses a state box.
+          const preferredRight = (source.cx + target.cx) / 2 >= graphCenter
           backSequence += 1
-          const sideX = sideRight
-            ? maxNodeRight + 40 + backSequence * 15
-            : minNodeLeft - 40 - backSequence * 15
-          const connection = connectionOverride(edge)
-          const start = connection !== null && connection.fromAngle !== undefined
-            ? boxAnchorAtAngle(source, connection.fromAngle)
-            : { x: source.cx, y: source.y + source.height }
-          const end = connection !== null && connection.toAngle !== undefined
-            ? boxAnchorAtAngle(target, connection.toAngle)
-            : { x: target.cx, y: target.y }
-          const lane = 14 + (backSequence % 5) * 14
-          const exitY = source.y + source.height + lane
-          const enterY = target.y - lane
-          const points = shiftMiddle([
-            start,
-            { x: sideX, y: exitY },
-            { x: sideX, y: enterY },
-            { x: target.cx, y: enterY },
-            end,
-          ], routeOffsetFor(edge))
-          const channelX = points.length > 2 ? points[1].x : sideX
-          const channelTop = Math.min(points[1].y, points[2].y)
-          const channelBottom = Math.max(points[1].y, points[2].y)
-          const candidates = []
-          if (box !== null) {
+          const sequence = backSequence
+          const channelXFor = (right) => (right
+            ? maxNodeRight + 40 + sequence * 15
+            : minNodeLeft - 40 - sequence * 15)
+          const plan = planSideRoute(edge, source, target, 'long', preferredRight, channelXFor, sequence)
+          const sideRight = plan.sideRight
+          const points = shiftMiddle(plan.points, routeOffsetFor(edge))
+          let candidates = []
+          if (plan.mode === 'bend') {
+            candidates = candidatesAlong(points, box, box !== null && box.numbered)
+          } else if (box !== null) {
+            const channelIndices = plan.channelIndices
+            const channelX = points[channelIndices[0]].x
+            const channelTop = Math.min(points[channelIndices[0]].y, points[channelIndices[1]].y)
+            const channelBottom = Math.max(points[channelIndices[0]].y, points[channelIndices[1]].y)
             for (const fraction of [0.5, 0.32, 0.68, 0.2, 0.8, 0.1, 0.9]) {
               const y = channelTop + (channelBottom - channelTop) * fraction
               if (box.numbered) candidates.push({ x: channelX, y })
@@ -2028,41 +2117,31 @@ window.__ModuleLoader__.load({
           annotated.push({
             edge, kind: 'long', points, labelPoints: points,
             arrowDirection: {
-              x: end.x - points[points.length - 2].x,
-              y: end.y - points[points.length - 2].y,
+              x: points[points.length - 1].x - points[points.length - 2].x,
+              y: points[points.length - 1].y - points[points.length - 2].y,
             },
             box, candidates, customPlacement: labelPlacementFor(edge), labelCenter: null,
           })
           return
         }
         if (backEdges.has(edgeIndex)) {
-          const sideRight = (source.cx + target.cx) / 2 >= graphCenter
+          const preferredRight = (source.cx + target.cx) / 2 >= graphCenter
           backSequence += 1
-          const sideX = sideRight
-            ? maxNodeRight + 44 + backSequence * 16
-            : minNodeLeft - 44 - backSequence * 16
-          const connection = connectionOverride(edge)
-          const start = connection !== null && connection.fromAngle !== undefined
-            ? boxAnchorAtAngle(source, connection.fromAngle)
-            : { x: source.cx, y: source.y }
-          const end = connection !== null && connection.toAngle !== undefined
-            ? boxAnchorAtAngle(target, connection.toAngle)
-            : { x: target.cx, y: target.y + target.height }
-          const lane = 14 + (backSequence % 5) * 14
-          const exitY = source.y - lane
-          const enterY = target.y + target.height + lane
-          const points = shiftMiddle([
-            start,
-            { x: sideX, y: exitY },
-            { x: sideX, y: enterY },
-            { x: target.cx, y: enterY },
-            end,
-          ], routeOffsetFor(edge))
-          const channelX = points.length > 2 ? points[1].x : sideX
-          const channelTop = Math.min(points[1].y, points[2].y)
-          const channelBottom = Math.max(points[1].y, points[2].y)
-          const candidates = []
-          if (box !== null) {
+          const sequence = backSequence
+          const channelXFor = (right) => (right
+            ? maxNodeRight + 44 + sequence * 16
+            : minNodeLeft - 44 - sequence * 16)
+          const plan = planSideRoute(edge, source, target, 'back', preferredRight, channelXFor, sequence)
+          const sideRight = plan.sideRight
+          const points = shiftMiddle(plan.points, routeOffsetFor(edge))
+          let candidates = []
+          if (plan.mode === 'bend') {
+            candidates = candidatesAlong(points, box, box !== null && box.numbered)
+          } else if (box !== null) {
+            const channelIndices = plan.channelIndices
+            const channelX = points[channelIndices[0]].x
+            const channelTop = Math.min(points[channelIndices[0]].y, points[channelIndices[1]].y)
+            const channelBottom = Math.max(points[channelIndices[0]].y, points[channelIndices[1]].y)
             for (const fraction of [0.5, 0.34, 0.66, 0.22, 0.78, 0.12, 0.88]) {
               const y = channelTop + (channelBottom - channelTop) * fraction
               if (box.numbered) candidates.push({ x: channelX, y })
@@ -2077,8 +2156,8 @@ window.__ModuleLoader__.load({
           annotated.push({
             edge, kind: 'back', points, labelPoints: points,
             arrowDirection: {
-              x: end.x - points[points.length - 2].x,
-              y: end.y - points[points.length - 2].y,
+              x: points[points.length - 1].x - points[points.length - 2].x,
+              y: points[points.length - 1].y - points[points.length - 2].y,
             },
             box, candidates, customPlacement: labelPlacementFor(edge), labelCenter: null,
           })
